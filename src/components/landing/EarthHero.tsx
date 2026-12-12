@@ -10,12 +10,13 @@
 //
 // Tuning (also live via /?tune=1): SPIN is radians per second, TILT_FOLLOW how far the
 // globe leans toward the pointer.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 
 import { fetchLiveFirmsData } from '@/data/firmsApi';
 import { DEFAULT_EARTH, type EarthTuning } from './earthTuning';
+import { HeroSatelliteScene } from './ViirsSatellite';
 
 const R = 3; // sphere radius (world units)
 const CENTER_Y = -2.62; // sphere centre sits below the frame, so only the cap shows
@@ -26,6 +27,10 @@ const INDONESIA = { lat: -2, lng: 118 };
 const EMBERS_PER_FIRE = 3;
 const MAX_EMBER_FIRES = 1800;
 const RING_FIRES = 6;
+const CAM_Z = 5;
+const FOV = 35;
+/** Bottom share of the full-hero canvas framed around the globe; extended upward via setViewOffset. */
+const EARTH_SHARE = 0.62;
 
 type Fire = { lat: number; lng: number; frp: number };
 
@@ -115,20 +120,88 @@ function Body() {
   );
 }
 
+function seeded(seed: number) {
+  let s = seed;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+
+/** GPU starfield behind the Earth and satellite (replaces 150 animated DOM spans). */
+function Starfield({ uniforms, count = 160 }: { uniforms: Record<string, THREE.IUniform>; count?: number }) {
+  const { geometry, material } = useMemo(() => {
+    const r = seeded(20261115);
+    const pos = new Float32Array(count * 3);
+    const attr = new Float32Array(count * 4); // size, peak, speed, phase
+    const warm = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const big = r() > 0.9;
+      const xNdc = r() * 2 - 1;
+      const yTop = Math.pow(r(), 1.35) * 0.92;
+      const yNdc = 1 - yTop * 2;
+      pos.set([xNdc, yNdc, 0.999], i * 3);
+      const size = big ? 2.4 + r() * 1.0 : 1.2 + r() * 0.7;
+      const peak = big ? 0.78 + r() * 0.2 : 0.35 + r() * 0.35;
+      const duration = 6 + r() * 8;
+      const delay = -r() * 14;
+      attr.set([size, peak, (Math.PI * 2) / duration, delay], i * 4);
+      warm[i] = r() > 0.72 ? 1 : 0;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aStar', new THREE.BufferAttribute(attr, 4));
+    g.setAttribute('aWarm', new THREE.BufferAttribute(warm, 1));
+    const m = new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      uniforms,
+      vertexShader: `
+        uniform float uTime;
+        uniform float uPixelRatio;
+        attribute vec4 aStar;
+        attribute float aWarm;
+        varying float vA;
+        varying float vWarm;
+        void main() {
+          float tw = 0.35 + 0.65 * (0.5 + 0.5 * sin((uTime - aStar.w) * aStar.z));
+          vA = aStar.y * tw;
+          vWarm = aWarm;
+          gl_PointSize = aStar.x * uPixelRatio;
+          gl_Position = vec4(position.xy, position.z, 1.0);
+        }`,
+      fragmentShader: `
+        varying float vA;
+        varying float vWarm;
+        void main() {
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          float a = smoothstep(1.0, 0.2, d) * vA;
+          if (a < 0.01) discard;
+          vec3 col = mix(vec3(0.96, 0.93, 0.9), vec3(1.0, 0.85, 0.66), vWarm);
+          gl_FragColor = vec4(col, a);
+        }`,
+    });
+    return { geometry: g, material: m };
+  }, [uniforms, count]);
+  useEffect(() => () => { geometry.dispose(); material.dispose(); }, [geometry, material]);
+  return <points geometry={geometry} material={material} frustumCulled={false} renderOrder={0} />;
+}
+
 /** Continents as fine dots, brighter toward the limb like the reference. */
 function LandDots({ latlng, uniforms }: { latlng: number[]; uniforms: Record<string, THREE.IUniform> }) {
   const { geometry, material } = useMemo(() => {
     const n = latlng.length / 2;
     const pos = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) {
-      const v = toVec(latlng[i * 2], latlng[i * 2 + 1], R * 1.001);
+      const v = toVec(latlng[i * 2], latlng[i * 2 + 1], R * 1.004);
       pos.set([v.x, v.y, v.z], i * 3);
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     const m = new THREE.ShaderMaterial({
       transparent: true,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       uniforms,
       vertexShader: `
@@ -161,7 +234,7 @@ function FireCores({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string
     const pos = new Float32Array(fires.length * 3);
     const t = new Float32Array(fires.length);
     fires.forEach((f, i) => {
-      const v = toVec(f.lat, f.lng, R * 1.002);
+      const v = toVec(f.lat, f.lng, R * 1.006);
       pos.set([v.x, v.y, v.z], i * 3);
       t[i] = frpT(f.frp);
     });
@@ -170,7 +243,7 @@ function FireCores({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string
     g.setAttribute('heat', new THREE.BufferAttribute(t, 1));
     const m = new THREE.ShaderMaterial({
       transparent: true,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       uniforms,
@@ -224,7 +297,7 @@ function Embers({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string, T
     const heat = new Float32Array(n);
     let k = 0;
     src.forEach((f) => {
-      const v = toVec(f.lat, f.lng, R * 1.002);
+      const v = toVec(f.lat, f.lng, R * 1.007);
       for (let e = 0; e < EMBERS_PER_FIRE; e++, k++) {
         pos.set([v.x, v.y, v.z], k * 3);
         seed.set([(e + Math.random()) / EMBERS_PER_FIRE, 0.18 + Math.random() * 0.22, Math.random() * 6.283], k * 3);
@@ -237,7 +310,7 @@ function Embers({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string, T
     g.setAttribute('heat', new THREE.BufferAttribute(heat, 1));
     const m = new THREE.ShaderMaterial({
       transparent: true,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       uniforms,
@@ -282,7 +355,7 @@ function Rings({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string, TH
     const pos = new Float32Array(top.length * 3);
     const phase = new Float32Array(top.length);
     top.forEach((f, i) => {
-      const v = toVec(f.lat, f.lng, R * 1.002);
+      const v = toVec(f.lat, f.lng, R * 1.008);
       pos.set([v.x, v.y, v.z], i * 3);
       phase[i] = i / top.length;
     });
@@ -291,7 +364,7 @@ function Rings({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string, TH
     g.setAttribute('phase', new THREE.BufferAttribute(phase, 1));
     const m = new THREE.ShaderMaterial({
       transparent: true,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       uniforms,
@@ -325,7 +398,21 @@ function Rings({ fires, uniforms }: { fires: Fire[]; uniforms: Record<string, TH
   return <points geometry={geometry} material={material} renderOrder={5} />;
 }
 
-function Globe({ fires, land, tuning, reducedMotion }: { fires: Fire[]; land: number[]; tuning: EarthTuning; reducedMotion: boolean }) {
+function CameraRig() {
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
+  const size = useThree((s) => s.size);
+  useLayoutEffect(() => {
+    const h = size.height * EARTH_SHARE;
+    camera.fov = FOV;
+    camera.position.set(0, 0, CAM_Z);
+    camera.aspect = size.width / h;
+    camera.setViewOffset(size.width, h, 0, h - size.height, size.width, size.height);
+    camera.updateProjectionMatrix();
+  }, [camera, size]);
+  return null;
+}
+
+function HeroScene({ fires, land, tuning, reducedMotion }: { fires: Fire[]; land: number[]; tuning: EarthTuning; reducedMotion: boolean }) {
   const spinRef = useRef<THREE.Group>(null);
   const tiltRef = useRef<THREE.Group>(null);
   const speed = useRef(0);
@@ -361,21 +448,25 @@ function Globe({ fires, land, tuning, reducedMotion }: { fires: Fire[]; land: nu
   });
 
   return (
-    <group position={[0, CENTER_Y, 0]}>
-      <group ref={tiltRef} rotation={[TILT, 0, 0]}>
-        <group ref={spinRef} rotation={[0, startY, 0]}>
-          <Body />
-          {land.length > 0 && <LandDots latlng={land} uniforms={uniforms} />}
-          {fires.length > 0 && (
-            <>
-              <FireCores fires={fires} uniforms={uniforms} />
-              <Embers fires={fires} uniforms={uniforms} />
-              <Rings fires={fires} uniforms={uniforms} />
-            </>
-          )}
+    <>
+      <Starfield uniforms={uniforms} />
+      <group position={[0, CENTER_Y, 0]}>
+        <group ref={tiltRef} rotation={[TILT, 0, 0]}>
+          <group ref={spinRef} rotation={[0, startY, 0]}>
+            <Body />
+            {land.length > 0 && <LandDots latlng={land} uniforms={uniforms} />}
+            {fires.length > 0 && (
+              <>
+                <FireCores fires={fires} uniforms={uniforms} />
+                <Embers fires={fires} uniforms={uniforms} />
+                <Rings fires={fires} uniforms={uniforms} />
+              </>
+            )}
+          </group>
         </group>
       </group>
-    </group>
+      <HeroSatelliteScene reducedMotion={reducedMotion} />
+    </>
   );
 }
 
@@ -425,14 +516,15 @@ export default function EarthHero({ tuning = DEFAULT_EARTH, onCount }: { tuning?
     <div ref={wrapRef} className="h-full w-full">
       <Canvas
         frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
-        camera={{ position: [0, 0, 5], fov: 35 }}
+        dpr={Math.min(1.5, window.devicePixelRatio || 1)}
+        camera={{ position: [0, 0, CAM_Z], fov: FOV, manual: true }}
         gl={{ antialias: true, alpha: true, powerPreference: 'high-performance' }}
         eventSource={document.body}
         eventPrefix="client"
         aria-hidden
       >
-        <Globe fires={fires} land={land} tuning={tuning} reducedMotion={reducedMotion} />
+        <CameraRig />
+        <HeroScene fires={fires} land={land} tuning={tuning} reducedMotion={reducedMotion} />
       </Canvas>
     </div>
   );

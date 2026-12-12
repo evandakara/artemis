@@ -1,0 +1,94 @@
+/* ─── MapLibre GL Custom Dark Theme ─── */
+
+.maplibregl-map {
+  background: #050505 !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+}
+
+.maplibregl-canvas {
+  outline: none;
+}
+
+/* Zoom Controls */
+.maplibregl-ctrl-group {
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background: rgba(15, 15, 15, 0.9) !important;
+  backdrop-filter: blur(8px) !important;
+  border-radius: 8px !important;
+  overflow: hidden !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+}
+
+.maplibregl-ctrl-group button {
+  background: transparent !important;
+  color: rgba(255, 255, 255, 0.75) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  width: 32px !important;
+  height: 32px !important;
+  transition: background-color 0.15s ease, color 0.15s ease !important;
+}
+
+.maplibregl-ctrl-group button:last-child {
+  border-bottom: none !important;
+}
+
+.maplibregl-ctrl-group button:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+.maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(0.88);
+}
+
+/* Popups & Tooltips */
+.maplibregl-popup-content {
+  background: rgba(15, 15, 15, 0.92) !important;
+  backdrop-filter: blur(12px) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 8px !important;
+  color: #e4e7ec !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5) !important;
+  padding: 8px 10px !important;
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+}
+
+.maplibregl-popup.custom-popup .maplibregl-popup-content {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+
+.maplibregl-popup-tip {
+  display: none !important;
+}
+
+.maplibregl-popup-close-button {
+  color: rgba(255, 255, 255, 0.4) !important;
+  padding: 4px 7px !important;
+  font-size: 16px !important;
+}
+
+.maplibregl-popup-close-button:hover {
+  color: rgba(255, 255, 255, 0.75) !important;
+  background: transparent !important;
+}
+
+/* Attribution */
+.maplibregl-ctrl-attrib {
+  background: rgba(8, 9, 8, 0.72) !important;
+  color: rgba(255, 255, 255, 0.6) !important;
+  backdrop-filter: blur(4px) !important;
+  font-size: 9px !important;
+  border-top-left-radius: 4px !important;
+}
+
+.maplibregl-ctrl-attrib a {
+  color: rgba(255, 255, 255, 0.75) !important;
+}
+
+.maplibregl-ctrl-attrib-button {
+  background-color: rgba(15, 15, 15, 0.85) !important;
+  filter: invert(0.85);
+}

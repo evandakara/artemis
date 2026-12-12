@@ -7,15 +7,13 @@ import { EmberField } from '@/components/landing/EmberField';
 import { LandingAtmosphere } from '@/components/landing/LandingAtmosphere';
 import { LandingFooter } from '@/components/landing/LandingFooter';
 import { LandingHeader } from '@/components/landing/LandingHeader';
-import { HeroStars } from '@/components/landing/HeroStars';
 import { cn } from '@/lib/utils';
 import { useInView } from '@/lib/useInView';
 import { fetchHistoryMeta, type HistoryMeta } from '@/data/historyApi';
 import { FIRE_CAMPAIGNS } from '@/data/fireCampaigns';
 
-// three.js is large: load the globe as its own chunk after first paint.
+// three.js is large: load the unified hero scene (stars, globe, fires, satellite) after first paint.
 const EarthHero = lazy(() => import('@/components/landing/EarthHero'));
-const ViirsSatellite = lazy(() => import('@/components/landing/ViirsSatellite'));
 
 /** If WebGL is unavailable or the globe fails, keep the page: render nothing in its place. */
 class GlobeBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -160,7 +158,6 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
         {/* Pulled up under the sticky header (-mt/pt of its height) so the space backdrop and
             stars run behind the translucent bar instead of the paper background. */}
         <section data-hero className="hero-orbit relative isolate -mt-[4.25rem] flex min-h-[100svh] flex-col overflow-hidden pt-[4.25rem] text-white">
-          <HeroStars />
           <div className="relative z-[2] mx-auto flex w-full max-w-[1440px] flex-1 flex-col items-center px-5 pb-[30vh] pt-10 text-center sm:px-8 sm:pt-12 lg:pb-[31vh]">
             <h1 className="font-display text-[clamp(1.85rem,4.4vw,4.6rem)] font-bold leading-[1.06] [text-shadow:0_2px_24px_#070504]">
               <span data-split-hero className="block">Wildfire signals are everywhere.</span>
@@ -196,10 +193,8 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
             </div>
           </div>
 
-          {/* The 3D moment. Outer div positions, inner divs animate (intro rise, scroll hand-off). */}
-          {/* data-html2canvas-ignore: the liquid-glass snapshot must never touch this canvas. html2canvas calls
-              getContext('2d') on canvases it clones, which would lock it and stop WebGL from starting. */}
-          <div aria-hidden data-html2canvas-ignore className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-[62vh] min-h-[340px]">
+          {/* The unified 3D WebGL stage (starfield, globe, fires, and orbiting VIIRS satellite). */}
+          <div aria-hidden className="pointer-events-none absolute inset-0 z-[1]">
             <div data-earth className="absolute inset-0 will-change-transform">
               <div data-earth-intro className="absolute inset-0">
                 <GlobeBoundary>
@@ -207,15 +202,6 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
                     <EarthHero tuning={earth} onCount={onCount} />
                   </Suspense>
                 </GlobeBoundary>
-                {/* The VIIRS carrier orbiting the Earth: a taller canvas (globe height / 0.62) on top of the
-                    globe with the same camera, so the satellite passes behind the real globe and never clips. */}
-                <div className="absolute inset-x-0 bottom-0 h-[161.3%]">
-                  <GlobeBoundary>
-                    <Suspense fallback={null}>
-                      <ViirsSatellite />
-                    </Suspense>
-                  </GlobeBoundary>
-                </div>
               </div>
             </div>
           </div>

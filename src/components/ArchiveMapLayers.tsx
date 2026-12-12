@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
+import maplibregl from 'maplibre-gl';
 import { cellToBoundary, cellToLatLng } from 'h3-js';
 import { Radio, ScanLine } from 'lucide-react';
 
@@ -12,6 +12,12 @@ import {
   type HexYear,
   type StaticSource,
 } from '@/data/historyApi';
+import {
+  BASEMAP_LABELS_LAYER_ID,
+  onStyleReady,
+  safeRemoveLayer,
+  safeRemoveSource,
+} from '@/lib/basemap';
 import { rampColor, RAMPS } from '@/lib/colorRamps';
 import { cn } from '@/lib/utils';
 import { useFilters } from '@/state/filters';
@@ -19,9 +25,11 @@ import { currentYearMonth, ymKey } from '@/state/yearMonth';
 import type { FireHotspot } from '@/types';
 import type { InspectTarget } from '@/components/HotspotInspector';
 
-const MAX_HEXES = 12000;
-const MAX_ELLIPSES = 1500;
+const MAX_ELLIPSES = 2500;
 const ELLIPSE_ZOOM = 9;
+
+type EmptyFC = GeoJSON.FeatureCollection<GeoJSON.Geometry>;
+const EMPTY_FC: EmptyFC = { type: 'FeatureCollection', features: [] };
 
 interface Footprint {
   lat: number;
@@ -32,21 +40,41 @@ interface Footprint {
   label: string;
 }
 
-/** Approximate a FIRMS pixel footprint: scan (km, across-track ≈ east–west) × track (km, north–south). */
-function ellipse(lat: number, lng: number, scanKm: number, trackKm: number, steps = 20): L.LatLngExpression[] {
+/** Approximate a FIRMS pixel footprint as a closed GeoJSON [lng, lat] polygon ring. */
+function ellipseRing(lat: number, lng: number, scanKm: number, trackKm: number, steps = 20): [number, number][] {
   const a = Math.max(scanKm, 0.2) / 2 / (111.32 * Math.cos((lat * Math.PI) / 180));
   const b = Math.max(trackKm, 0.2) / 2 / 110.57;
-  return Array.from({ length: steps }, (_, i) => {
-    const t = (i / steps) * Math.PI * 2;
-    return [lat + b * Math.sin(t), lng + a * Math.cos(t)] as L.LatLngExpression;
-  });
+  const ring: [number, number][] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = ((i % steps) / steps) * Math.PI * 2;
+    ring.push([lng + a * Math.cos(t), lat + b * Math.sin(t)]);
+  }
+  return ring;
 }
 
-function useMapView(map: L.Map | null) {
-  const [view, setView] = useState<{ bounds: L.LatLngBounds; zoom: number } | null>(null);
+function padBounds(b: maplibregl.LngLatBounds, ratio = 0.15): maplibregl.LngLatBounds {
+  const sw = b.getSouthWest();
+  const ne = b.getNorthEast();
+  const dLng = (ne.lng - sw.lng) * ratio;
+  const dLat = (ne.lat - sw.lat) * ratio;
+  return new maplibregl.LngLatBounds(
+    [Math.max(-180, sw.lng - dLng), Math.max(-89.9, sw.lat - dLat)],
+    [Math.min(180, ne.lng + dLng), Math.min(89.9, ne.lat + dLat)],
+  );
+}
+
+function boundsIntersectsBbox(b: maplibregl.LngLatBounds, bbox: [number, number, number, number]): boolean {
+  const [minLat, minLng, maxLat, maxLng] = bbox;
+  const sw = b.getSouthWest();
+  const ne = b.getNorthEast();
+  return !(maxLng < sw.lng || minLng > ne.lng || maxLat < sw.lat || minLat > ne.lat);
+}
+
+function useMapView(map: maplibregl.Map | null) {
+  const [view, setView] = useState<{ bounds: maplibregl.LngLatBounds; zoom: number } | null>(null);
   useEffect(() => {
     if (!map) return;
-    const update = () => setView({ bounds: map.getBounds().pad(0.15), zoom: map.getZoom() });
+    const update = () => setView({ bounds: padBounds(map.getBounds(), 0.15), zoom: map.getZoom() });
     update();
     map.on('moveend', update);
     return () => {
@@ -61,7 +89,7 @@ export function ArchiveMapLayers({
   liveHotspots,
   onInspect,
 }: {
-  map: L.Map | null;
+  map: maplibregl.Map | null;
   liveHotspots: FireHotspot[];
   onInspect?: (target: InspectTarget) => void;
 }) {
@@ -72,28 +100,167 @@ export function ArchiveMapLayers({
   const [showStatic, setShowStatic] = useState(false);
   const [staticSources, setStaticSources] = useState<StaticSource[] | null>(null);
   const [footprints, setFootprints] = useState<Footprint[]>([]);
-  const groups = useRef<{ hex: L.LayerGroup; ellipses: L.LayerGroup; statics: L.LayerGroup; renderer: L.Canvas } | null>(null);
+
+  const onInspectRef = useRef(onInspect);
+  onInspectRef.current = onInspect;
+  const focusRef = useRef(focus);
+  focusRef.current = focus;
 
   const isCurrent = focus ? ymKey(focus) === ymKey(currentYearMonth()) : false;
 
-  // Create panes + layer groups once per map.
+  // Create MapLibre GeoJSON sources + WebGL layers once per map.
   useEffect(() => {
     if (!map) return;
-    if (!map.getPane('archivePane')) map.createPane('archivePane').style.zIndex = '405';
-    if (!map.getPane('ellipsePane')) map.createPane('ellipsePane').style.zIndex = '415';
-    const renderer = L.canvas({ pane: 'archivePane', padding: 0.2 });
-    const g = {
-      hex: L.layerGroup().addTo(map),
-      ellipses: L.layerGroup().addTo(map),
-      statics: L.layerGroup().addTo(map),
-      renderer,
+    const tooltip = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
+    let attached = false;
+
+    const onHexClick = (e: maplibregl.MapMouseEvent & { features?: maplibregl.MapGeoJSONFeature[] }) => {
+      const f = e.features?.[0];
+      const cellId = f?.properties?.id as string | undefined;
+      const v = Number(f?.properties?.v);
+      const curFocus = focusRef.current;
+      if (!cellId || !curFocus || !Number.isFinite(v)) return;
+      const [lat, lng] = cellToLatLng(cellId);
+      onInspectRef.current?.({
+        lat,
+        lng,
+        cell: cellId,
+        archive: { year: curFocus.year, month: curFocus.month, value: v },
+      });
     };
-    groups.current = g;
+
+    const onMouseMove = (e: maplibregl.MapMouseEvent) => {
+      const targetLayers = ['archive-ellipses-fill', 'archive-statics-layer', 'archive-hex-fill'].filter((id) =>
+        map.getLayer(id),
+      );
+      if (targetLayers.length === 0) return;
+      const features = map.queryRenderedFeatures(e.point, { layers: targetLayers });
+      const top = features[0];
+      if (!top) {
+        tooltip.remove();
+        return;
+      }
+      if (top.layer.id === 'archive-hex-fill') {
+        map.getCanvas().style.cursor = 'pointer';
+      }
+      const tipHtml = top.properties?.tipHtml as string | undefined;
+      if (tipHtml) {
+        tooltip.setLngLat(e.lngLat).setHTML(tipHtml).addTo(map);
+      }
+    };
+
+    const onMouseLeave = () => {
+      tooltip.remove();
+      map.getCanvas().style.cursor = '';
+    };
+
+    const cancel = onStyleReady(map, () => {
+      const beforeId = map.getLayer('live-modis-layer')
+        ? 'live-modis-layer'
+        : map.getLayer(BASEMAP_LABELS_LAYER_ID)
+          ? BASEMAP_LABELS_LAYER_ID
+          : undefined;
+
+      if (!map.getSource('archive-hex')) {
+        map.addSource('archive-hex', { type: 'geojson', data: EMPTY_FC });
+      }
+      if (!map.getLayer('archive-hex-fill')) {
+        map.addLayer(
+          {
+            id: 'archive-hex-fill',
+            type: 'fill',
+            source: 'archive-hex',
+            paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.85 },
+          },
+          beforeId,
+        );
+      }
+      if (!map.getLayer('archive-hex-line')) {
+        map.addLayer(
+          {
+            id: 'archive-hex-line',
+            type: 'line',
+            source: 'archive-hex',
+            minzoom: 8,
+            paint: { 'line-color': '#050505', 'line-width': 0.5 },
+          },
+          beforeId,
+        );
+      }
+
+      if (!map.getSource('archive-ellipses')) {
+        map.addSource('archive-ellipses', { type: 'geojson', data: EMPTY_FC });
+      }
+      if (!map.getLayer('archive-ellipses-fill')) {
+        map.addLayer(
+          {
+            id: 'archive-ellipses-fill',
+            type: 'fill',
+            source: 'archive-ellipses',
+            paint: { 'fill-color': '#ecb067', 'fill-opacity': 0.08 },
+          },
+          beforeId,
+        );
+      }
+      if (!map.getLayer('archive-ellipses-line')) {
+        map.addLayer(
+          {
+            id: 'archive-ellipses-line',
+            type: 'line',
+            source: 'archive-ellipses',
+            paint: { 'line-color': '#ecb067', 'line-width': 1, 'line-opacity': 0.9 },
+          },
+          beforeId,
+        );
+      }
+
+      if (!map.getSource('archive-statics')) {
+        map.addSource('archive-statics', { type: 'geojson', data: EMPTY_FC });
+      }
+      if (!map.getLayer('archive-statics-layer')) {
+        map.addLayer(
+          {
+            id: 'archive-statics-layer',
+            type: 'circle',
+            source: 'archive-statics',
+            layout: { visibility: 'none' },
+            paint: {
+              'circle-radius': 3,
+              'circle-color': '#050505',
+              'circle-stroke-color': '#a1a1a1',
+              'circle-stroke-width': 1,
+            },
+          },
+          beforeId,
+        );
+      }
+
+      map.on('click', 'archive-hex-fill', onHexClick);
+      map.on('mousemove', onMouseMove);
+      map.on('mouseleave', 'archive-hex-fill', onMouseLeave);
+      map.on('mouseleave', 'archive-ellipses-fill', onMouseLeave);
+      map.on('mouseleave', 'archive-statics-layer', onMouseLeave);
+      attached = true;
+    });
+
     return () => {
-      g.hex.remove();
-      g.ellipses.remove();
-      g.statics.remove();
-      groups.current = null;
+      cancel();
+      tooltip.remove();
+      if (attached) {
+        map.off('click', 'archive-hex-fill', onHexClick);
+        map.off('mousemove', onMouseMove);
+        map.off('mouseleave', 'archive-hex-fill', onMouseLeave);
+        map.off('mouseleave', 'archive-ellipses-fill', onMouseLeave);
+        map.off('mouseleave', 'archive-statics-layer', onMouseLeave);
+      }
+      safeRemoveLayer(map, 'archive-statics-layer');
+      safeRemoveSource(map, 'archive-statics');
+      safeRemoveLayer(map, 'archive-ellipses-line');
+      safeRemoveLayer(map, 'archive-ellipses-fill');
+      safeRemoveSource(map, 'archive-ellipses');
+      safeRemoveLayer(map, 'archive-hex-line');
+      safeRemoveLayer(map, 'archive-hex-fill');
+      safeRemoveSource(map, 'archive-hex');
     };
   }, [map]);
 
@@ -128,41 +295,39 @@ export function ArchiveMapLayers({
     return { ids, values, ceiling: Math.max(ceiling, 1), total };
   }, [hex, focus]);
 
-  // Draw hexes inside the current view.
+  // Push all month hexes once to the GPU GeoJSON source (no pan/zoom rebuilds).
   useEffect(() => {
-    const g = groups.current;
-    if (!g) return;
-    g.hex.clearLayers();
-    if (!monthCells || !view || !focus) return;
-    const top = Math.log1p(monthCells.ceiling);
-    const visible: { id: string; v: number; boundary: [number, number][] }[] = [];
-    for (let i = 0; i < monthCells.ids.length; i++) {
-      const boundary = cellToBoundary(monthCells.ids[i]) as [number, number][];
-      const [lat, lng] = boundary[0];
-      if (view.bounds.contains([lat, lng])) visible.push({ id: monthCells.ids[i], v: monthCells.values[i], boundary });
-    }
-    visible.sort((a, b) => b.v - a.v);
-    const label = `${MONTH_LABELS[focus.month - 1]} ${focus.year}`;
-    for (const cell of visible.slice(0, MAX_HEXES)) {
-      const t = Math.min(Math.log1p(cell.v) / top, 1);
-      const color = rampColor(ramp, 0.08 + 0.92 * t);
-      L.polygon(cell.boundary, {
-        renderer: g.renderer,
-        pane: 'archivePane',
-        stroke: view.zoom >= 8,
-        color: '#050505',
-        weight: 0.5,
-        fillColor: color,
-        fillOpacity: 0.85,
-      })
-        .bindTooltip(`${label} · ${cell.v.toFixed(1)} MODIS-equivalent fire cell-days`, { sticky: true, className: 'custom-popup' })
-        .on('click', () => {
-          const [lat, lng] = cellToLatLng(cell.id);
-          onInspect?.({ lat, lng, cell: cell.id, archive: { year: focus.year, month: focus.month, value: cell.v } });
-        })
-        .addTo(g.hex);
-    }
-  }, [monthCells, view, ramp, focus, onInspect]);
+    if (!map) return;
+
+    return onStyleReady(map, () => {
+      const src = map.getSource('archive-hex') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      if (!monthCells || !focus) {
+        src.setData(EMPTY_FC);
+        return;
+      }
+      const top = Math.log1p(monthCells.ceiling);
+      const label = `${MONTH_LABELS[focus.month - 1]} ${focus.year}`;
+      const features: GeoJSON.Feature[] = monthCells.ids.map((id, i) => {
+        const v = monthCells.values[i];
+        const t = Math.min(Math.log1p(v) / top, 1);
+        const color = rampColor(ramp, 0.08 + 0.92 * t);
+        const ring = cellToBoundary(id, true) as [number, number][];
+        if (ring.length > 0) ring.push(ring[0]);
+        return {
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [ring] },
+          properties: {
+            id,
+            v,
+            color,
+            tipHtml: `${label} · ${v.toFixed(1)} MODIS-equivalent fire cell-days`,
+          },
+        };
+      });
+      src.setData({ type: 'FeatureCollection', features });
+    });
+  }, [map, monthCells, ramp, focus]);
 
   // Detection footprints at high zoom: archive detections for the focused month, or live ones.
   useEffect(() => {
@@ -174,9 +339,16 @@ export function ArchiveMapLayers({
     if (!focus || isCurrent) {
       setFootprints(
         liveHotspots
-          .filter((h) => view.bounds.contains([h.lat, h.lng]) && h.scan > 0)
+          .filter((h) => view.bounds.contains([h.lng, h.lat]) && h.scan > 0)
           .slice(0, MAX_ELLIPSES)
-          .map((h) => ({ lat: h.lat, lng: h.lng, scan: h.scan, track: h.track, frp: h.frp, label: `${h.source}${h.satellite ? ` · ${h.satellite}` : ''} · ${h.acqTime} UTC` })),
+          .map((h) => ({
+            lat: h.lat,
+            lng: h.lng,
+            scan: h.scan,
+            track: h.track,
+            frp: h.frp,
+            label: `${h.source}${h.satellite ? ` · ${h.satellite}` : ''} · ${h.acqTime} UTC`,
+          })),
       );
       return;
     }
@@ -184,15 +356,21 @@ export function ArchiveMapLayers({
       .then(async (meta) => {
         const regions = Object.entries(meta.regions).filter(([, r]) => {
           if (!r.points || !r.bounds) return false;
-          const [minLat, minLng, maxLat, maxLng] = r.bounds;
-          return view.bounds.intersects(L.latLngBounds([minLat, minLng], [maxLat, maxLng]));
+          return boundsIntersectsBbox(view.bounds, r.bounds);
         });
         const rows = (await Promise.all(regions.map(([id]) => fetchArchiveHotspots(id, focus.year)))).flat();
         const prefix = `${focus.year}-${String(focus.month).padStart(2, '0')}`;
         const out = rows
-          .filter((h) => h.date.startsWith(prefix) && (!maskStatic || !h.static) && view.bounds.contains([h.lat, h.lon]))
+          .filter((h) => h.date.startsWith(prefix) && (!maskStatic || !h.static) && view.bounds.contains([h.lon, h.lat]))
           .slice(0, MAX_ELLIPSES)
-          .map((h) => ({ lat: h.lat, lng: h.lon, scan: h.scan, track: h.track, frp: h.frp, label: `${h.sensor} · ${h.date} ${h.time.slice(0, 2)}:${h.time.slice(2)} UTC` }));
+          .map((h) => ({
+            lat: h.lat,
+            lng: h.lon,
+            scan: h.scan,
+            track: h.track,
+            frp: h.frp,
+            label: `${h.sensor} · ${h.date} ${h.time.slice(0, 2)}:${h.time.slice(2)} UTC`,
+          }));
         if (!cancelled) setFootprints(out);
       })
       .catch(() => !cancelled && setFootprints([]));
@@ -202,53 +380,57 @@ export function ArchiveMapLayers({
   }, [view, focus, isCurrent, liveHotspots, maskStatic]);
 
   useEffect(() => {
-    const g = groups.current;
-    if (!g) return;
-    g.ellipses.clearLayers();
-    for (const f of footprints) {
-      L.polygon(ellipse(f.lat, f.lng, f.scan, f.track), {
-        pane: 'ellipsePane',
-        color: '#ecb067',
-        weight: 1,
-        opacity: 0.9,
-        fillColor: '#ecb067',
-        fillOpacity: 0.08,
-      })
-        .bindTooltip(`${f.label}<br/>FRP ${f.frp.toFixed(1)} MW · pixel ≈ ${f.scan.toFixed(2)} × ${f.track.toFixed(2)} km`, { sticky: true, className: 'custom-popup' })
-        .addTo(g.ellipses);
-    }
-  }, [footprints]);
+    if (!map) return;
 
-  // Static heat sources removed by the mask (optional overlay).
+    return onStyleReady(map, () => {
+      const src = map.getSource('archive-ellipses') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      src.setData({
+        type: 'FeatureCollection',
+        features: footprints.map((f) => ({
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [ellipseRing(f.lat, f.lng, f.scan, f.track)] },
+          properties: {
+            tipHtml: `${f.label}<br/>FRP ${f.frp.toFixed(1)} MW · pixel ≈ ${f.scan.toFixed(2)} × ${f.track.toFixed(2)} km`,
+          },
+        })),
+      });
+    });
+  }, [map, footprints]);
+
+  // Static heat sources removed by the mask (optional overlay, loaded once and rendered in WebGL).
   useEffect(() => {
     if (!showStatic || staticSources) return;
     fetchStaticSources().then((s) => setStaticSources(s.sources)).catch(() => setStaticSources([]));
   }, [showStatic, staticSources]);
 
   useEffect(() => {
-    const g = groups.current;
-    if (!g) return;
-    g.statics.clearLayers();
-    if (!showStatic || !staticSources || !view) return;
-    staticSources
-      .filter((s) => view.bounds.contains([s.lat, s.lon]))
-      .slice(0, 4000)
-      .forEach((s) => {
-        L.circleMarker([s.lat, s.lon], {
-          renderer: g.renderer,
-          radius: 3,
-          color: '#a1a1a1',
-          weight: 1,
-          fillColor: '#050505',
-          fillOpacity: 1,
-        })
-          .bindTooltip(
-            `Masked static heat · ${s.reason === 'persistent' ? `burns year-round (max ${s.maxDays} days/yr)` : s.reason}`,
-            { className: 'custom-popup' },
-          )
-          .addTo(g.statics);
+    if (!map || !staticSources) return;
+
+    return onStyleReady(map, () => {
+      const src = map.getSource('archive-statics') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      src.setData({
+        type: 'FeatureCollection',
+        features: staticSources.map((s) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [s.lon, s.lat] },
+          properties: {
+            tipHtml: `Masked static heat · ${s.reason === 'persistent' ? `burns year-round (max ${s.maxDays} days/yr)` : s.reason}`,
+          },
+        })),
       });
-  }, [showStatic, staticSources, view]);
+    });
+  }, [map, staticSources]);
+
+  useEffect(() => {
+    if (!map) return;
+    return onStyleReady(map, () => {
+      if (map.getLayer('archive-statics-layer')) {
+        map.setLayoutProperty('archive-statics-layer', 'visibility', showStatic ? 'visible' : 'none');
+      }
+    });
+  }, [map, showStatic]);
 
   const zoomedIn = (view?.zoom ?? 0) >= ELLIPSE_ZOOM;
   const top = monthCells ? monthCells.ceiling : 1;

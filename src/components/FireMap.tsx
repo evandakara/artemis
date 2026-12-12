@@ -1,9 +1,17 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
-import L from 'leaflet';
-import { addCartoBasemap } from '@/lib/basemap';
-import 'leaflet/dist/leaflet.css';
-import { cn } from '@/lib/utils';
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import { Info } from 'lucide-react';
+
+import {
+  BASEMAP_LABELS_LAYER_ID,
+  bboxToGeoJson,
+  circleToGeoJson,
+  createDarkMapStyle,
+  onStyleReady,
+  ringToGeoJson,
+} from '@/lib/basemap';
+import { cn } from '@/lib/utils';
 import type { FireHotspot, Region } from '@/types';
 import { REGIONS } from '@/data/regions';
 import { fetchCurrentWeather, type CurrentWeather } from '@/data/weatherApi';
@@ -32,12 +40,14 @@ interface FireMapProps {
   showAllRegions: boolean;
   onToggleAllRegions: () => void;
   onLocationChange: (location: string) => void;
-  onMapReady: (map: L.Map) => void;
+  onMapReady: (map: maplibregl.Map) => void;
 }
 
+const MAX_LIVE_MAP_POINTS = 25000;
+const LIVE_LAYER_IDS = ['live-harmonized-layer', 'live-viirs-layer', 'live-modis-layer'] as const;
 
-const MAX_LIVE_MAP_POINTS = 1000;
-
+type EmptyFC = GeoJSON.FeatureCollection<GeoJSON.Geometry>;
+const EMPTY_FC: EmptyFC = { type: 'FeatureCollection', features: [] };
 
 export function FireMap({
   region,
@@ -59,23 +69,15 @@ export function FireMap({
   onMapReady,
 }: FireMapProps) {
   const mapRef = useRef<HTMLDivElement>(null);
-  const mapInstance = useRef<L.Map | null>(null);
-  const layersRef = useRef<{
-    modis: L.FeatureGroup;
-    viirs: L.FeatureGroup;
-    harmonized: L.FeatureGroup;
-    regions: L.FeatureGroup;
-    aoi: L.FeatureGroup;
-    draft: L.FeatureGroup;
-  }>({
-    modis: new L.FeatureGroup(),
-    viirs: new L.FeatureGroup(),
-    harmonized: new L.FeatureGroup(),
-    regions: new L.FeatureGroup(),
-    aoi: new L.FeatureGroup(),
-    draft: new L.FeatureGroup(),
-  });
+  const mapInstance = useRef<maplibregl.Map | null>(null);
   const initialView = useRef({ center: region.center, zoom: region.zoom });
+  const hotspotByKey = useRef<Map<string, FireHotspot>>(new Map());
+  const drawModeRef = useRef<DrawMode>(drawMode);
+  drawModeRef.current = drawMode;
+  const onInspectRef = useRef(onInspect);
+  onInspectRef.current = onInspect;
+  const onLocationChangeRef = useRef(onLocationChange);
+  onLocationChangeRef.current = onLocationChange;
 
   const [showModis, setShowModis] = useState(false);
   const [showViirs, setShowViirs] = useState(false);
@@ -87,41 +89,256 @@ export function FireMap({
   const [weatherError, setWeatherError] = useState<string | null>(null);
   const [isWeatherLoading, setIsWeatherLoading] = useState(false);
 
-  // Initialize map
+  // Initialize MapLibre WebGL map
   useEffect(() => {
     if (!mapRef.current || mapInstance.current) return;
 
-    const map = L.map(mapRef.current, {
-      zoomControl: false,
+    const map = new maplibregl.Map({
+      container: mapRef.current,
+      style: createDarkMapStyle({ labels: true }),
+      center: [initialView.current.center[1], initialView.current.center[0]],
+      zoom: initialView.current.zoom,
       minZoom: 2,
-      maxBounds: [
-        [-90, -180],
-        [90, 180],
-      ],
-      maxBoundsViscosity: 1.0,
-      worldCopyJump: false,
-    }).setView(initialView.current.center, initialView.current.zoom);
+      maxZoom: 18,
+      renderWorldCopies: false,
+      attributionControl: { compact: true },
+    });
 
-    L.control.zoom({ position: 'bottomright' }).addTo(map);
-    map.createPane('modisPane').style.zIndex = '420';
-    map.createPane('viirsPane').style.zIndex = '430';
-    map.createPane('harmonizedPane').style.zIndex = '440';
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 
-    // CARTO dark tiles with a key, Esri's keyless dark canvas without one (src/lib/basemap.ts).
-    addCartoBasemap(map, { labels: true, maxZoom: 19, minZoom: 2, noWrap: true });
+    const popup = new maplibregl.Popup({ className: 'custom-popup', closeButton: false, maxWidth: '280px' });
+    const regionTooltip = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
 
-    // Add layer groups to map
-    layersRef.current.modis.addTo(map);
-    layersRef.current.viirs.addTo(map);
-    layersRef.current.harmonized.addTo(map);
-    layersRef.current.regions.addTo(map);
-    layersRef.current.aoi.addTo(map);
-    layersRef.current.draft.addTo(map);
+    map.once('style.load', () => {
+      const beforeLabels = map.getLayer(BASEMAP_LABELS_LAYER_ID) ? BASEMAP_LABELS_LAYER_ID : undefined;
+
+      map.addSource('regions', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer(
+        {
+          id: 'regions-fill-layer',
+          type: 'fill',
+          source: 'regions',
+          paint: { 'fill-color': '#ffffff', 'fill-opacity': 0.05 },
+        },
+        beforeLabels,
+      );
+      map.addLayer(
+        {
+          id: 'regions-line-layer',
+          type: 'line',
+          source: 'regions',
+          paint: {
+            'line-color': '#ffffff',
+            'line-width': 1,
+            'line-opacity': 0.3,
+            'line-dasharray': [4, 4],
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('aoi', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer(
+        {
+          id: 'aoi-fill-layer',
+          type: 'fill',
+          source: 'aoi',
+          filter: ['==', ['geometry-type'], 'Polygon'],
+          paint: {
+            'fill-color': '#e4e7ec',
+            'fill-opacity': ['coalesce', ['get', 'fillOpacity'], 0.03],
+          },
+        },
+        beforeLabels,
+      );
+      map.addLayer(
+        {
+          id: 'aoi-line-layer',
+          type: 'line',
+          source: 'aoi',
+          filter: ['==', ['geometry-type'], 'Polygon'],
+          paint: {
+            'line-color': '#e4e7ec',
+            'line-width': 1.5,
+            'line-opacity': 0.7,
+            'line-dasharray': [6, 5],
+          },
+        },
+        beforeLabels,
+      );
+      map.addLayer(
+        {
+          id: 'aoi-center-layer',
+          type: 'circle',
+          source: 'aoi',
+          filter: ['==', ['geometry-type'], 'Point'],
+          paint: {
+            'circle-radius': 3,
+            'circle-color': '#e4e7ec',
+            'circle-stroke-color': '#e4e7ec',
+            'circle-stroke-width': 1.5,
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('live-modis', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer(
+        {
+          id: 'live-modis-layer',
+          type: 'circle',
+          source: 'live-modis',
+          layout: { visibility: 'none' },
+          paint: {
+            'circle-radius': ['get', 'radius'],
+            'circle-color': '#050505',
+            'circle-opacity': 0.55,
+            'circle-stroke-color': ['get', 'color'],
+            'circle-stroke-width': 1.75,
+            'circle-stroke-opacity': 1,
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('live-viirs', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer(
+        {
+          id: 'live-viirs-layer',
+          type: 'circle',
+          source: 'live-viirs',
+          layout: { visibility: 'none' },
+          paint: {
+            'circle-radius': ['get', 'radius'],
+            'circle-color': ['get', 'color'],
+            'circle-opacity': 0.95,
+            'circle-stroke-color': '#050505',
+            'circle-stroke-width': 1,
+            'circle-stroke-opacity': 0.9,
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('live-harmonized', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer(
+        {
+          id: 'live-harmonized-layer',
+          type: 'circle',
+          source: 'live-harmonized',
+          layout: { visibility: 'visible' },
+          paint: {
+            'circle-radius': ['get', 'radius'],
+            'circle-color': ['case', ['==', ['get', 'source'], 'MODIS'], '#050505', ['get', 'color']],
+            'circle-opacity': ['case', ['==', ['get', 'source'], 'MODIS'], 0.55, 0.95],
+            'circle-stroke-color': ['case', ['==', ['get', 'source'], 'MODIS'], ['get', 'color'], '#050505'],
+            'circle-stroke-width': ['case', ['==', ['get', 'source'], 'MODIS'], 1.75, 1],
+            'circle-stroke-opacity': ['case', ['==', ['get', 'source'], 'MODIS'], 1, 0.9],
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('draft', { type: 'geojson', data: EMPTY_FC });
+      map.addLayer({
+        id: 'draft-line-layer',
+        type: 'line',
+        source: 'draft',
+        filter: ['==', ['geometry-type'], 'LineString'],
+        paint: {
+          'line-color': '#ecb067',
+          'line-width': 1.5,
+          'line-dasharray': [4, 4],
+        },
+      });
+      map.addLayer({
+        id: 'draft-points-layer',
+        type: 'circle',
+        source: 'draft',
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: {
+          'circle-radius': ['get', 'radius'],
+          'circle-color': '#0b0b0b',
+          'circle-stroke-color': '#ecb067',
+          'circle-stroke-width': 1.5,
+        },
+      });
+
+      onMapReady(map);
+    });
+
+    const visibleLiveLayers = () =>
+      LIVE_LAYER_IDS.filter((id) => map.getLayer(id) && map.getLayoutProperty(id, 'visibility') !== 'none');
+
+    map.on('click', (e) => {
+      if (drawModeRef.current !== 'none') return;
+      const layers = visibleLiveLayers();
+      if (layers.length === 0) return;
+      const features = map.queryRenderedFeatures(e.point, { layers });
+      const top = features[0];
+      const key = top?.properties?.key as string | undefined;
+      if (!key) return;
+      const point = hotspotByKey.current.get(key);
+      if (!point) return;
+
+      const color = (top.properties?.color as string | undefined) ?? '#e69430';
+      const html = `
+        <div style="background-color: #0f0f0f; border: 1px solid rgba(255,255,255,0.08); padding: 12px; border-radius: 8px; color: #fff; font-family: Inter, sans-serif; min-width: 200px;">
+          <div style="display: flex; align-items: center; gap: 6px; font-weight: 600; margin-bottom: 8px; color: #e5e5e5; text-transform: uppercase; font-size: 12px; letter-spacing: 0.05em;"><span style="width: 8px; height: 8px; border-radius: 9999px; background: ${color}; flex-shrink: 0;"></span>${point.source}${point.satellite ? ` · ${point.satellite}` : ''} Detection</div>
+          <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 13px;">
+            <span style="color: #888;">FRP</span>
+            <span style="font-family: 'JetBrains Mono', monospace;">${point.frp.toFixed(1)} MW</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 13px;">
+            <span style="color: #888;">Confidence</span>
+            <span style="font-family: 'JetBrains Mono', monospace;">${point.confidence}%</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; font-size: 13px;">
+            <span style="color: #888;">Brightness</span>
+            <span style="font-family: 'JetBrains Mono', monospace;">${point.brightness.toFixed(1)} K</span>
+          </div>
+        </div>
+      `;
+      popup.setLngLat([point.lng, point.lat]).setHTML(html).addTo(map);
+      onInspectRef.current?.(point);
+      setSelectedCoordinates({ lat: point.lat, lng: point.lng });
+      reverseGeocode(point.lat, point.lng)
+        .then((location) => onLocationChangeRef.current(location.displayName))
+        .catch(() => onLocationChangeRef.current('Selected disaster area'));
+    });
+
+    map.on('mousemove', (e) => {
+      if (drawModeRef.current !== 'none') return;
+      const liveLayers = visibleLiveLayers();
+      if (liveLayers.length > 0 && map.queryRenderedFeatures(e.point, { layers: liveLayers }).length > 0) {
+        map.getCanvas().style.cursor = 'pointer';
+        regionTooltip.remove();
+        return;
+      }
+      if (map.getLayer('regions-fill-layer')) {
+        const reg = map.queryRenderedFeatures(e.point, { layers: ['regions-fill-layer'] });
+        if (reg.length > 0 && reg[0].properties?.name) {
+          map.getCanvas().style.cursor = '';
+          regionTooltip
+            .setLngLat(e.lngLat)
+            .setText(String(reg[0].properties.name))
+            .addTo(map);
+          return;
+        }
+      }
+      map.getCanvas().style.cursor = '';
+      regionTooltip.remove();
+    });
+
+    map.getCanvas().addEventListener('mouseleave', () => {
+      regionTooltip.remove();
+    });
 
     mapInstance.current = map;
-    onMapReady(map);
 
     return () => {
+      popup.remove();
+      regionTooltip.remove();
       map.remove();
       mapInstance.current = null;
     };
@@ -129,154 +346,160 @@ export function FireMap({
 
   // Update map view when region changes
   useEffect(() => {
-    if (mapInstance.current) {
-      mapInstance.current.flyTo([region.center[0], region.center[1]], region.zoom, {
-        duration: 1.5
-      });
-    }
+    const map = mapInstance.current;
+    if (!map) return;
+    map.flyTo({ center: [region.center[1], region.center[0]], zoom: region.zoom, duration: 1500 });
   }, [region]);
 
-  // Update markers
+  // Update live hotspot GeoJSON sources
   useEffect(() => {
-    if (!mapInstance.current) return;
+    const map = mapInstance.current;
+    if (!map) return;
 
-    const { modis, viirs, harmonized } = layersRef.current;
-    modis.clearLayers();
-    viirs.clearLayers();
-    harmonized.clearLayers();
+    const cancel = onStyleReady(map, () => {
+      const lookup = new Map<string, FireHotspot>();
+      const isLiveDate = selectedDate !== null && liveDate === selectedDate;
 
-    if (!selectedDate) return;
+      const buildFC = (prefix: string, points: FireHotspot[], scaleBump: number): EmptyFC => {
+        if (!isLiveDate) return EMPTY_FC;
+        const filtered = points
+          .filter((point) => aoiContains(aoi, point.lat, point.lng))
+          .sort((a, b) => b.frp - a.frp)
+          .slice(0, MAX_LIVE_MAP_POINTS)
+          .reverse();
 
-    const isLiveDate = liveDate === selectedDate;
-    const filterLive = (points: FireHotspot[]) => isLiveDate
-      ? points.filter((point) => aoiContains(aoi, point.lat, point.lng))
-        .sort((a, b) => b.frp - a.frp).slice(0, MAX_LIVE_MAP_POINTS)
-        .reverse() // draw the hottest last, on top
-      : [];
-    // Only real FIRMS observations are drawn. Historical dates render nothing
-    // until the processed archive layer (Sprint 2) is available.
-    const hotspots = {
-      modis: filterLive(liveModisHotspots),
-      viirs: filterLive(liveViirsHotspots),
-      harmonized: filterLive(liveHarmonizedHotspots),
-    };
+        return {
+          type: 'FeatureCollection',
+          features: filtered.map((point, idx) => {
+            const key = `${prefix}:${point.id}:${idx}`;
+            lookup.set(key, point);
+            const color = frpColor(ramp, point.frp);
+            const baseR = 2.5 + 2 * frpT(point.frp) + scaleBump;
+            const radius = point.source === 'MODIS' ? baseR + 0.5 : baseR;
+            return {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [point.lng, point.lat] },
+              properties: { key, color, radius, source: point.source },
+            };
+          }),
+        };
+      };
 
-    const createPopup = (point: FireHotspot, color: string) => `
-      <div style="background-color: #0f0f0f; border: 1px solid rgba(255,255,255,0.04); padding: 12px; border-radius: 8px; color: #fff; font-family: Inter, sans-serif; min-width: 200px;">
-        <div style="display: flex; align-items: center; gap: 6px; font-weight: 600; margin-bottom: 8px; color: #e5e5e5; text-transform: uppercase; font-size: 12px; letter-spacing: 0.05em;"><span style="width: 8px; height: 8px; border-radius: 9999px; background: ${color}; flex-shrink: 0;"></span>${point.source}${point.satellite ? ` · ${point.satellite}` : ''} Detection</div>
-        <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 13px;">
-          <span style="color: #888;">FRP</span>
-          <span style="font-family: 'JetBrains Mono', monospace;">${point.frp.toFixed(1)} MW</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 13px;">
-          <span style="color: #888;">Confidence</span>
-          <span style="font-family: 'JetBrains Mono', monospace;">${point.confidence}%</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-size: 13px;">
-          <span style="color: #888;">Brightness</span>
-          <span style="font-family: 'JetBrains Mono', monospace;">${point.brightness.toFixed(1)} K</span>
-        </div>
-      </div>
-    `;
+      const modisFC = buildFC('m', liveModisHotspots, 0);
+      const viirsFC = buildFC('v', liveViirsHotspots, 0);
+      const harmFC = buildFC('h', liveHarmonizedHotspots, 0.5);
+      hotspotByKey.current = lookup;
 
-    const addMarkers = (
-      data: FireHotspot[],
-      group: L.FeatureGroup,
-      pane: string,
-      scaleBump: number,
-    ) => {
-      data.forEach(point => {
-        // Colour = FRP on the selected ramp; shape = sensor (VIIRS filled, MODIS ring).
-        // Small dots (2.5–4.5 px, + scale bump per layer) keep the archive hexes visible.
-        const color = frpColor(ramp, point.frp);
-        const r = 2.5 + 2 * frpT(point.frp) + scaleBump;
-        const marker = L.circleMarker([point.lat, point.lng], point.source === 'MODIS'
-          ? { radius: r + 0.5, fillColor: '#050505', fillOpacity: 0.55, color, weight: 1.75, opacity: 1, pane }
-          : { radius: r, fillColor: color, fillOpacity: 0.95, color: '#050505', weight: 1, opacity: 0.9, pane });
+      (map.getSource('live-modis') as maplibregl.GeoJSONSource | undefined)?.setData(modisFC);
+      (map.getSource('live-viirs') as maplibregl.GeoJSONSource | undefined)?.setData(viirsFC);
+      (map.getSource('live-harmonized') as maplibregl.GeoJSONSource | undefined)?.setData(harmFC);
+    });
 
-        marker.bindPopup(createPopup(point, color), {
-          className: 'custom-popup',
-          closeButton: false,
-        });
-        marker.on('click', () => {
-          onInspect?.(point);
-          setSelectedCoordinates({ lat: point.lat, lng: point.lng });
-          reverseGeocode(point.lat, point.lng)
-            .then((location) => onLocationChange(location.displayName))
-            .catch(() => onLocationChange('Selected disaster area'));
-        });
-        
-        group.addLayer(marker);
-      });
-    };
+    return cancel;
+  }, [aoi, selectedDate, liveDate, liveModisHotspots, liveViirsHotspots, liveHarmonizedHotspots, ramp]);
 
-    addMarkers(hotspots.modis, modis, 'modisPane', 0);
-    addMarkers(hotspots.viirs, viirs, 'viirsPane', 0);
-    addMarkers(hotspots.harmonized, harmonized, 'harmonizedPane', 0.5);
-
-  }, [aoi, selectedDate, liveDate, liveModisHotspots, liveViirsHotspots, liveHarmonizedHotspots, onLocationChange, onInspect, ramp]);
-
-  // Outline the active area of interest (neutral stroke; orange is reserved for signal).
+  // Outline the active area of interest
   useEffect(() => {
-    const group = layersRef.current.aoi;
-    group.clearLayers();
-    const style: L.PathOptions = { color: '#e4e7ec', weight: 1.5, opacity: 0.7, dashArray: '6 5', fillColor: '#e4e7ec', fillOpacity: 0.03, interactive: false };
-    if (aoi.kind === 'point') {
-      L.circle([aoi.lat, aoi.lng], { ...style, radius: aoi.radiusKm * 1000 }).addTo(group);
-      L.circleMarker([aoi.lat, aoi.lng], { radius: 3, color: '#e4e7ec', weight: 1.5, fillOpacity: 1, interactive: false }).addTo(group);
-    } else if (aoi.kind === 'polygon') {
-      L.polygon(aoi.points, style).addTo(group);
-    } else if (aoi.regionId !== 'global') {
-      L.rectangle(region.bounds, { ...style, fillOpacity: 0 }).addTo(group);
-    }
+    const map = mapInstance.current;
+    if (!map) return;
+
+    return onStyleReady(map, () => {
+      const src = map.getSource('aoi') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      const features: GeoJSON.Feature[] = [];
+      if (aoi.kind === 'point') {
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [circleToGeoJson(aoi.lat, aoi.lng, aoi.radiusKm)] },
+          properties: { fillOpacity: 0.03 },
+        });
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [aoi.lng, aoi.lat] },
+          properties: {},
+        });
+      } else if (aoi.kind === 'polygon') {
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [ringToGeoJson(aoi.points)] },
+          properties: { fillOpacity: 0.03 },
+        });
+      } else if (aoi.regionId !== 'global') {
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [bboxToGeoJson(region.bounds)] },
+          properties: { fillOpacity: 0 },
+        });
+      }
+      src.setData({ type: 'FeatureCollection', features });
+    });
   }, [aoi, region.bounds]);
 
   // Interactive drawing: polygon vertices or a point centre.
   useEffect(() => {
     const map = mapInstance.current;
     if (!map || drawMode === 'none') return;
-    const container = map.getContainer();
-    const draft = layersRef.current.draft;
+    const canvas = map.getCanvas();
     const vertices: LatLng[] = [];
-    container.style.cursor = 'crosshair';
+    canvas.style.cursor = 'crosshair';
     map.doubleClickZoom.disable();
 
     const redraw = () => {
-      draft.clearLayers();
+      const src = map.getSource('draft') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      const features: GeoJSON.Feature[] = [];
       if (vertices.length > 1) {
-        L.polyline(vertices, { color: '#ecb067', weight: 1.5, dashArray: '4 4', interactive: false }).addTo(draft);
+        features.push({
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: vertices.map(([lat, lng]) => [lng, lat]),
+          },
+          properties: {},
+        });
       }
-      vertices.forEach((v, i) => {
-        L.circleMarker(v, {
-          radius: i === 0 ? 5 : 3.5, color: '#ecb067', weight: 1.5, fillColor: '#0b0b0b', fillOpacity: 1, interactive: false,
-        }).addTo(draft);
+      vertices.forEach(([lat, lng], i) => {
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [lng, lat] },
+          properties: { radius: i === 0 ? 5 : 3.5 },
+        });
       });
+      src.setData({ type: 'FeatureCollection', features });
     };
+
     const finish = () => {
       if (vertices.length >= 3) onAoiDrawn({ kind: 'polygon', points: [...vertices] });
       onDrawModeChange('none');
     };
-    const onClick = (e: L.LeafletMouseEvent) => {
-      const point: LatLng = [Number(e.latlng.lat.toFixed(4)), Number(e.latlng.lng.toFixed(4))];
+
+    const onClick = (e: maplibregl.MapMouseEvent) => {
+      const point: LatLng = [Number(e.lngLat.lat.toFixed(4)), Number(e.lngLat.lng.toFixed(4))];
       if (drawMode === 'point') {
         onAoiDrawn({ kind: 'point', lat: point[0], lng: point[1], radiusKm: aoi.kind === 'point' ? aoi.radiusKm : 25 });
         onDrawModeChange('none');
         return;
       }
       if (vertices.length >= 3) {
-        const first = map.latLngToContainerPoint(vertices[0]);
-        if (first.distanceTo(e.containerPoint) < 12) {
+        const first = map.project([vertices[0][1], vertices[0][0]]);
+        if (Math.hypot(first.x - e.point.x, first.y - e.point.y) < 12) {
           finish();
           return;
         }
       }
-      // A double-click fires two clicks first; ignore the repeat at the same spot.
       const last = vertices[vertices.length - 1];
-      if (last && map.latLngToContainerPoint(last).distanceTo(e.containerPoint) < 6) return;
+      if (last) {
+        const lastPx = map.project([last[1], last[0]]);
+        if (Math.hypot(lastPx.x - e.point.x, lastPx.y - e.point.y) < 6) return;
+      }
       vertices.push(point);
       redraw();
     };
-    const onDblClick = () => finish();
+
+    const onDblClick = (e: maplibregl.MapMouseEvent) => {
+      e.preventDefault();
+      finish();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onDrawModeChange('none');
     };
@@ -288,8 +511,8 @@ export function FireMap({
       map.off('click', onClick);
       map.off('dblclick', onDblClick);
       window.removeEventListener('keydown', onKey);
-      draft.clearLayers();
-      container.style.cursor = '';
+      (map.getSource('draft') as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY_FC);
+      canvas.style.cursor = '';
       map.doubleClickZoom.enable();
     };
   }, [drawMode, aoi, onAoiDrawn, onDrawModeChange]);
@@ -320,35 +543,25 @@ export function FireMap({
 
   // Update regions overlay
   useEffect(() => {
-    if (!mapInstance.current) return;
-    
-    const { regions } = layersRef.current;
-    regions.clearLayers();
+    const map = mapInstance.current;
+    if (!map) return;
 
-    if (showAllRegions) {
-      REGIONS.forEach(r => {
-        const bounds = L.latLngBounds(
-          [r.bounds[0][0], r.bounds[0][1]],
-          [r.bounds[1][0], r.bounds[1][1]]
-        );
-        
-        const rect = L.rectangle(bounds, {
-          color: '#ffffff',
-          weight: 1,
-          dashArray: '4, 4',
-          fillOpacity: 0.05,
-          opacity: 0.3
-        });
-        
-        rect.bindTooltip(r.name, {
-          permanent: false,
-          direction: 'center',
-          className: 'bg-[#0f0f0f] border border-white/5 text-white px-2 py-1 rounded text-xs'
-        });
-
-        regions.addLayer(rect);
+    return onStyleReady(map, () => {
+      const src = map.getSource('regions') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      if (!showAllRegions) {
+        src.setData(EMPTY_FC);
+        return;
+      }
+      src.setData({
+        type: 'FeatureCollection',
+        features: REGIONS.map((r) => ({
+          type: 'Feature',
+          geometry: { type: 'Polygon', coordinates: [bboxToGeoJson(r.bounds)] },
+          properties: { name: r.name },
+        })),
       });
-    }
+    });
   }, [showAllRegions]);
 
   // Handle layer visibility
@@ -356,17 +569,17 @@ export function FireMap({
     const map = mapInstance.current;
     if (!map) return;
 
-    const { modis, viirs, harmonized } = layersRef.current;
-
-    if (showModis) map.addLayer(modis);
-    else map.removeLayer(modis);
-
-    if (showViirs) map.addLayer(viirs);
-    else map.removeLayer(viirs);
-
-    if (showHarmonized) map.addLayer(harmonized);
-    else map.removeLayer(harmonized);
-
+    return onStyleReady(map, () => {
+      if (map.getLayer('live-modis-layer')) {
+        map.setLayoutProperty('live-modis-layer', 'visibility', showModis ? 'visible' : 'none');
+      }
+      if (map.getLayer('live-viirs-layer')) {
+        map.setLayoutProperty('live-viirs-layer', 'visibility', showViirs ? 'visible' : 'none');
+      }
+      if (map.getLayer('live-harmonized-layer')) {
+        map.setLayoutProperty('live-harmonized-layer', 'visibility', showHarmonized ? 'visible' : 'none');
+      }
+    });
   }, [showModis, showViirs, showHarmonized]);
 
   return (
@@ -408,7 +621,7 @@ export function FireMap({
           </div>
         </div>
       </div>
-      
+
       {/* Controls Overlay */}
       <div className="pointer-events-none absolute bottom-3 right-3 top-3 z-[1000] flex max-w-[calc(100%-1.5rem)] flex-col gap-2 sm:bottom-4 sm:right-4 sm:top-4">
         <div className="pointer-events-auto flex max-h-full flex-col gap-3 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#0e0e0e]/90 p-3 backdrop-blur-md sm:p-4">
@@ -452,46 +665,46 @@ export function FireMap({
               </p>
             </div>
           )}
-          
-            <div className="border-b border-white/[0.08] pb-3">
-              <div className="font-mono text-[9px] uppercase tracking-[0.14em] text-white/55">Fire intensity · FRP</div>
-              <div className="mt-1.5 h-2 w-40 rounded-[2px]" style={{ background: frpGradient(ramp) }} />
-              <div className="relative mt-1 h-3 w-40 font-mono text-[9px] tabular-nums text-white/55">
-                {FRP_TICKS.map((v) => (
-                  <span key={v} className="absolute -translate-x-1/2 first:translate-x-0 last:-translate-x-full" style={{ left: `${frpT(v) * 100}%` }}>{v}</span>
-                ))}
-              </div>
-              <div className="mt-1 font-mono text-[9px] text-white/55">MW · log scale</div>
-              <div className="mt-2 flex gap-3 text-[11px] text-white/65">
-                <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full border border-black bg-white/85" /> VIIRS</span>
-                <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full border-[1.5px] border-white/85 bg-black/60" /> MODIS</span>
-              </div>
+
+          <div className="border-b border-white/[0.08] pb-3">
+            <div className="font-mono text-[9px] uppercase tracking-[0.14em] text-white/55">Fire intensity · FRP</div>
+            <div className="mt-1.5 h-2 w-40 rounded-[2px]" style={{ background: frpGradient(ramp) }} />
+            <div className="relative mt-1 h-3 w-40 font-mono text-[9px] tabular-nums text-white/55">
+              {FRP_TICKS.map((v) => (
+                <span key={v} className="absolute -translate-x-1/2 first:translate-x-0 last:-translate-x-full" style={{ left: `${frpT(v) * 100}%` }}>{v}</span>
+              ))}
             </div>
+            <div className="mt-1 font-mono text-[9px] text-white/55">MW · log scale</div>
+            <div className="mt-2 flex gap-3 text-[11px] text-white/65">
+              <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full border border-black bg-white/85" /> VIIRS</span>
+              <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full border-[1.5px] border-white/85 bg-black/60" /> MODIS</span>
+            </div>
+          </div>
 
           <label className="group flex cursor-pointer items-center gap-3 rounded-[4px] has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#d9831c]">
             <div
-              className={cn("w-3 h-3 rounded-full border", !showHarmonized && "border-white/20")}
+              className={cn('w-3 h-3 rounded-full border', !showHarmonized && 'border-white/20')}
               style={showHarmonized ? { background: frpGradient(ramp), borderColor: 'rgba(255,255,255,0.5)' } : undefined}
             />
-            <span className={cn("text-sm", showHarmonized ? "text-white" : "text-white/50 group-hover:text-white/70")}>Harmonized</span>
+            <span className={cn('text-sm', showHarmonized ? 'text-white' : 'text-white/50 group-hover:text-white/70')}>Harmonized</span>
             <input type="checkbox" className="sr-only" checked={showHarmonized} onChange={(e) => setShowHarmonized(e.target.checked)} />
           </label>
 
           <label className="group flex cursor-pointer items-center gap-3 rounded-[4px] has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#d9831c]">
             <div
-              className={cn("w-3 h-3 rounded-full border", !showModis && "border-white/20")}
+              className={cn('w-3 h-3 rounded-full border', !showModis && 'border-white/20')}
               style={showModis ? { background: frpGradient(ramp), borderColor: 'rgba(255,255,255,0.5)' } : undefined}
             />
-            <span className={cn("text-sm", showModis ? "text-white" : "text-white/50 group-hover:text-white/70")}>MODIS Raw</span>
+            <span className={cn('text-sm', showModis ? 'text-white' : 'text-white/50 group-hover:text-white/70')}>MODIS Raw</span>
             <input type="checkbox" className="sr-only" checked={showModis} onChange={(e) => setShowModis(e.target.checked)} />
           </label>
 
           <label className="group flex cursor-pointer items-center gap-3 rounded-[4px] has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#d9831c]">
             <div
-              className={cn("w-3 h-3 rounded-full border", !showViirs && "border-white/20")}
+              className={cn('w-3 h-3 rounded-full border', !showViirs && 'border-white/20')}
               style={showViirs ? { background: frpGradient(ramp), borderColor: 'rgba(255,255,255,0.5)' } : undefined}
             />
-            <span className={cn("text-sm", showViirs ? "text-white" : "text-white/50 group-hover:text-white/70")}>VIIRS Raw</span>
+            <span className={cn('text-sm', showViirs ? 'text-white' : 'text-white/50 group-hover:text-white/70')}>VIIRS Raw</span>
             <input type="checkbox" className="sr-only" checked={showViirs} onChange={(e) => setShowViirs(e.target.checked)} />
           </label>
         </div>
@@ -503,22 +716,6 @@ export function FireMap({
           {showAllRegions ? 'Hide Regions' : 'Show Regions'}
         </button>
       </div>
-
-      <style>{`
-        .leaflet-popup-content-wrapper {
-          background: transparent;
-          box-shadow: none;
-          padding: 0;
-        }
-        .leaflet-popup-tip {
-          background: #0f0f0f;
-          border-top: 1px solid rgba(255,255,255,0.04);
-          border-left: 1px solid rgba(255,255,255,0.04);
-        }
-        .leaflet-container {
-          font-family: inherit;
-        }
-      `}</style>
     </div>
   );
 }

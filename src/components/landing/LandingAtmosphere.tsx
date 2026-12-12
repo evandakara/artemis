@@ -1,9 +1,8 @@
-// Landing-only atmosphere on one fixed, viewport-sized 2D canvas (cheap at any page height):
+// Landing-only atmosphere on one fixed, viewport-sized WebGL canvas (1 GL_POINTS draw call):
 //  - Embers rise from the footer and thin out upward until "02 Inside Artemis"
-//    (from the element marked [data-embers-from] to the bottom of the page).
-//  - A faint yellow smoke trail follows the cursor, in the hero only (user request: very low-key).
-// Purely decorative. Fine pointers only for the smoke; nothing under reduced motion.
-// data-html2canvas-ignore keeps it out of the liquid-glass snapshot.
+//    (from [data-embers-from] to the bottom of the page).
+//  - A faint yellow smoke trail follows the cursor, in the hero only.
+// Automatically pauses rAF when off the ember section and no puffs remain.
 import { useEffect, useRef } from 'react';
 
 interface Ember {
@@ -20,7 +19,7 @@ interface Ember {
 
 interface Puff {
   x: number;
-  y: number; // document coordinates, so smoke stays where it was left while scrolling
+  y: number; // document coordinates
   vx: number;
   vy: number;
   r0: number;
@@ -31,7 +30,38 @@ interface Puff {
 }
 
 const MAX_PUFFS = 180;
+const MAX_EMBERS = 320;
 const PUFF_SPACING = 12;
+const FLOATS_PER_VERTEX = 7; // x, y, size, r, g, b, a
+
+function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const h = hDeg / 60;
+  const x = c * (1 - Math.abs((h % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 1) [r, g, b] = [c, x, 0];
+  else if (h < 2) [r, g, b] = [x, c, 0];
+  else if (h < 3) [r, g, b] = [0, c, x];
+  else if (h < 4) [r, g, b] = [0, x, c];
+  else if (h < 5) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [r + m, g + m, b + m];
+}
+
+function compile(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
+}
 
 export function LandingAtmosphere() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -39,27 +69,109 @@ export function LandingAtmosphere() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const finePointer = window.matchMedia('(pointer: fine)').matches;
+    const gl = canvas.getContext('webgl', { alpha: true, antialias: false, depth: false, premultipliedAlpha: true });
+    if (!gl) return;
 
+    const vs = compile(
+      gl,
+      gl.VERTEX_SHADER,
+      `
+      attribute vec2 a_pos;
+      attribute float a_size;
+      attribute vec4 a_color;
+      uniform vec2 u_viewport;
+      uniform float u_dpr;
+      varying vec4 v_color;
+      void main() {
+        vec2 clip = (a_pos / u_viewport) * 2.0 - 1.0;
+        gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+        gl_PointSize = a_size * u_dpr;
+        v_color = a_color;
+      }`,
+    );
+    const fs = compile(
+      gl,
+      gl.FRAGMENT_SHADER,
+      `
+      precision mediump float;
+      varying vec4 v_color;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0;
+        if (d >= 1.0) discard;
+        float g = pow(1.0 - d, 2.2) * v_color.a;
+        gl_FragColor = vec4(v_color.rgb, g);
+      }`,
+    );
+    if (!vs || !fs) return;
+
+    const program = gl.createProgram();
+    if (!program) return;
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.deleteProgram(program);
+      return;
+    }
+
+    gl.useProgram(program);
+    const aPos = gl.getAttribLocation(program, 'a_pos');
+    const aSize = gl.getAttribLocation(program, 'a_size');
+    const aColor = gl.getAttribLocation(program, 'a_color');
+    const uViewport = gl.getUniformLocation(program, 'u_viewport');
+    const uDpr = gl.getUniformLocation(program, 'u_dpr');
+
+    const verts = new Float32Array((MAX_PUFFS + MAX_EMBERS) * FLOATS_PER_VERTEX);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts.byteLength, gl.DYNAMIC_DRAW);
+
+    const stride = FLOATS_PER_VERTEX * 4;
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(aSize);
+    gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, stride, 8);
+    gl.enableVertexAttribArray(aColor);
+    gl.vertexAttribPointer(aColor, 4, gl.FLOAT, false, stride, 12);
+
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(0, 0, 0, 0);
+
+    const finePointer = window.matchMedia('(pointer: fine)').matches;
     let vw = 0;
     let vh = 0;
-    let top = 0; // document y where embers end (top of section 02)
-    let bottom = 0; // document height
+    let dpr = 1;
+    let top = 0;
+    let bottom = 0;
+    let heroTop = 0;
+    let heroBottom = 0;
     let embers: Ember[] = [];
     const puffs: Puff[] = [];
     let last = performance.now();
     let raf = 0;
+    let running = false;
+    let cleared = true;
     let lastPt: { x: number; y: number } | null = null;
 
     const measure = () => {
+      const sy = window.scrollY;
       const from = document.querySelector('[data-embers-from]');
-      top = from ? from.getBoundingClientRect().top + window.scrollY : 0;
+      top = from ? from.getBoundingClientRect().top + sy : 0;
       bottom = document.documentElement.scrollHeight;
+      const hero = document.querySelector('[data-hero]');
+      if (hero) {
+        const r = hero.getBoundingClientRect();
+        heroTop = r.top + sy;
+        heroBottom = r.bottom + sy;
+      } else {
+        heroTop = 0;
+        heroBottom = 0;
+      }
     };
 
-    // Denser near the footer, thinning toward section 02.
     const spawn = (ember?: Ember, fresh = false): Ember => {
       const h = Math.max(1, bottom - top);
       const e = ember ?? ({} as Ember);
@@ -75,27 +187,48 @@ export function LandingAtmosphere() {
       return e;
     };
 
+    const hasWork = () => {
+      if (puffs.length > 0) return true;
+      const sy = window.scrollY;
+      return sy + vh > top && sy < bottom;
+    };
+
+    const ensureRunning = () => {
+      if (running || document.visibilityState !== 'visible') return;
+      if (!hasWork()) return;
+      running = true;
+      last = performance.now();
+      raf = requestAnimationFrame(frame);
+    };
+
+    const stopLoop = () => {
+      running = false;
+      cancelAnimationFrame(raf);
+    };
+
     const resize = () => {
-      const dpr = Math.min(1.75, window.devicePixelRatio || 1);
+      dpr = Math.min(1.5, window.devicePixelRatio || 1);
       vw = window.innerWidth;
       vh = window.innerHeight;
       canvas.width = Math.round(vw * dpr);
       canvas.height = Math.round(vh * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(uViewport, vw, vh);
+      gl.uniform1f(uDpr, dpr);
       measure();
       const target = Math.round(((bottom - top) * vw) / 22000);
-      embers = Array.from({ length: Math.max(60, Math.min(320, target)) }, () => spawn(undefined, true));
+      embers = Array.from({ length: Math.max(60, Math.min(MAX_EMBERS, target)) }, () => spawn(undefined, true));
+      ensureRunning();
     };
 
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
-      // Hero only: outside it the trail stops (puffs already drawn fade out on their own).
-      const hero = document.querySelector('[data-hero]')?.getBoundingClientRect();
-      if (!hero || ev.clientY < hero.top || ev.clientY > hero.bottom) {
+      const docY = ev.clientY + window.scrollY;
+      if (docY < heroTop || docY > heroBottom) {
         lastPt = null;
         return;
       }
-      const p = { x: ev.clientX, y: ev.clientY + window.scrollY };
+      const p = { x: ev.clientX, y: docY };
       const from = lastPt ?? p;
       const dist = Math.hypot(p.x - from.x, p.y - from.y);
       const steps = Math.min(16, Math.max(1, Math.floor(dist / PUFF_SPACING)));
@@ -115,17 +248,19 @@ export function LandingAtmosphere() {
         });
       }
       lastPt = p;
+      ensureRunning();
     };
-    const onLeave = () => (lastPt = null);
+    const onLeave = () => {
+      lastPt = null;
+    };
 
     const frame = (now: number) => {
+      if (!running) return;
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const sy = window.scrollY;
-      ctx.clearRect(0, 0, vw, vh);
+      let count = 0;
 
-      // Smoke first, so embers glow through it. Added light, so it reads as a faint glow on the dark hero.
-      ctx.globalCompositeOperation = 'lighter';
       for (let i = puffs.length - 1; i >= 0; i--) {
         const p = puffs[i];
         p.age += dt;
@@ -140,22 +275,19 @@ export function LandingAtmosphere() {
         const r = p.r0 + (p.r1 - p.r0) * (1 - Math.pow(1 - t, 2));
         const a = Math.sin(Math.PI * Math.min(1, t * 1.6 + 0.08)) * (1 - t) * 0.06;
         const y = p.y - sy;
-        if (y < -r || y > vh + r) continue;
-        // Pale yellow, a touch warmer on some puffs.
-        const g = ctx.createRadialGradient(p.x, y, 0, p.x, y, r);
-        const c = p.tone > 0.5 ? '255,226,140' : '255,200,96';
-        g.addColorStop(0, `rgba(${c},${a})`);
-        g.addColorStop(0.5, `rgba(${c},${a * 0.45})`);
-        g.addColorStop(1, `rgba(${c},0)`);
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(p.x, y, r, 0, Math.PI * 2);
-        ctx.fill();
+        if (y < -r || y > vh + r || a <= 0.002) continue;
+        const off = count * FLOATS_PER_VERTEX;
+        verts[off] = p.x;
+        verts[off + 1] = y;
+        verts[off + 2] = r * 2;
+        verts[off + 3] = 1.0;
+        verts[off + 4] = p.tone > 0.5 ? 226 / 255 : 200 / 255;
+        verts[off + 5] = p.tone > 0.5 ? 140 / 255 : 96 / 255;
+        verts[off + 6] = a;
+        count++;
       }
 
-      // Embers, only where the range overlaps the viewport.
       if (sy + vh > top && sy < bottom) {
-        ctx.globalCompositeOperation = 'lighter';
         const span = Math.max(1, bottom - top);
         for (const e of embers) {
           e.age += dt;
@@ -169,36 +301,54 @@ export function LandingAtmosphere() {
           if (y < -10 || y > vh + 10) continue;
           const x = e.x + Math.sin(e.phase) * e.sway;
           const lifeT = e.age / e.life;
-          // Fade in and out over the ember's life, and thin out toward section 02.
           const depth = Math.min(1, ((e.y - top) / span) * 5);
           const a = Math.sin(Math.PI * lifeT) * depth * (0.6 + 0.4 * Math.sin(e.phase * 5));
           if (a <= 0.01) continue;
-          const rr = e.r * 4;
-          const g = ctx.createRadialGradient(x, y, 0, x, y, rr);
-          g.addColorStop(0, `hsla(${e.hue},100%,70%,${a})`);
-          g.addColorStop(0.35, `hsla(${e.hue},95%,52%,${a * 0.5})`);
-          g.addColorStop(1, `hsla(${e.hue},90%,42%,0)`);
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(x, y, rr, 0, Math.PI * 2);
-          ctx.fill();
+          const [er, eg, eb] = hslToRgb(e.hue, 0.95, 0.62);
+          const off = count * FLOATS_PER_VERTEX;
+          verts[off] = x;
+          verts[off + 1] = y;
+          verts[off + 2] = e.r * 8;
+          verts[off + 3] = er;
+          verts[off + 4] = eg;
+          verts[off + 5] = eb;
+          verts[off + 6] = a;
+          count++;
+          if (count >= MAX_PUFFS + MAX_EMBERS) break;
         }
       }
-      raf = requestAnimationFrame(frame);
+
+      if (count > 0) {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, verts.subarray(0, count * FLOATS_PER_VERTEX));
+        gl.drawArrays(gl.POINTS, 0, count);
+        cleared = false;
+      } else if (!cleared) {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        cleared = true;
+      }
+
+      if (hasWork() && document.visibilityState === 'visible') {
+        raf = requestAnimationFrame(frame);
+      } else {
+        running = false;
+      }
     };
 
-    const start = () => {
-      cancelAnimationFrame(raf);
-      last = performance.now();
-      raf = requestAnimationFrame(frame);
+    const onScroll = () => ensureRunning();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') ensureRunning();
+      else stopLoop();
     };
-    const onVis = () => (document.visibilityState === 'visible' ? start() : cancelAnimationFrame(raf));
 
     resize();
-    start();
+    ensureRunning();
     window.addEventListener('resize', resize);
-    // Late content (news, charts) changes the page height: re-measure the ember range.
-    const ro = new ResizeObserver(() => measure());
+    window.addEventListener('scroll', onScroll, { passive: true });
+    const ro = new ResizeObserver(() => {
+      measure();
+      ensureRunning();
+    });
     ro.observe(document.body);
     document.addEventListener('visibilitychange', onVis);
     if (finePointer) {
@@ -207,14 +357,18 @@ export function LandingAtmosphere() {
     }
 
     return () => {
-      cancelAnimationFrame(raf);
+      stopLoop();
       window.removeEventListener('resize', resize);
+      window.removeEventListener('scroll', onScroll);
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pointermove', onMove);
       document.documentElement.removeEventListener('pointerleave', onLeave);
+      gl.deleteBuffer(vbo);
+      gl.deleteProgram(program);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
     };
   }, []);
 
-  return <canvas ref={canvasRef} aria-hidden data-html2canvas-ignore className="pointer-events-none fixed inset-0 z-[15] h-full w-full" />;
+  return <canvas ref={canvasRef} aria-hidden className="pointer-events-none fixed inset-0 z-[15] h-full w-full" />;
 }

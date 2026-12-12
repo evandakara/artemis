@@ -28,30 +28,6 @@ function scrollToSection(id: string) {
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-/** "light" or "dark" for what is drawn at (x, y), or null if nothing tells. */
-function toneAt(x: number, y: number): 'light' | 'dark' | null {
-  let el = document.elementFromPoint(x, y) as HTMLElement | null;
-  while (el && el !== document.body) {
-    const bg = getComputedStyle(el).backgroundColor;
-    const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(bg);
-    if (m && (m[4] === undefined || Number(m[4]) >= 0.5)) {
-      const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
-      return lum > 0.55 ? 'light' : 'dark';
-    }
-    const tone = el.dataset.headerTone;
-    if (tone === 'light' || tone === 'dark') {
-      const split = Number(el.dataset.headerToneSplit);
-      if (split > 0) {
-        const r = el.getBoundingClientRect();
-        if ((y - r.top) / r.height > split) return tone === 'light' ? 'dark' : 'light';
-      }
-      return tone;
-    }
-    el = el.parentElement;
-  }
-  return null;
-}
-
 const NAV_BASE = 'rounded-[4px] px-2 py-2 text-[12px] font-medium uppercase tracking-[0.2em] transition-colors duration-300';
 
 export function LandingHeader({ onEnterConsole, onOpenAbout, onOpen }: Props) {
@@ -68,37 +44,47 @@ export function LandingHeader({ onEnterConsole, onOpenAbout, onOpen }: Props) {
   ];
 
   // Solid over the hero; transparent with adaptive ink below it.
-  // Runs straight from the scroll event (throttled to ~16 updates/s with a trailing call),
-  // not from requestAnimationFrame, so it also keeps up when frames are throttled.
+  // Uses cached section elements and a single rAF gate on scroll (zero elementFromPoint / getComputedStyle).
   useEffect(() => {
-    let last = 0;
-    let trailing = 0;
+    let raf = 0;
+    const hero = document.querySelector('[data-hero]') as HTMLElement | null;
+    const bands = Array.from(document.querySelectorAll<HTMLElement>('[data-header-tone], .ticker, footer'));
+
     const update = () => {
-      last = performance.now();
+      raf = 0;
       const header = headerRef.current;
       if (!header) return;
       const h = header.getBoundingClientRect().height;
-      const hero = document.querySelector('[data-hero]');
       if (hero && hero.getBoundingClientRect().bottom > h) {
         setMode('solid');
         return;
       }
       const y = h + 4;
-      const votes = [0.12, 0.5, 0.88].map((f) => toneAt(window.innerWidth * f, y));
-      const light = votes.filter((v) => v === 'light').length;
-      const dark = votes.filter((v) => v === 'dark').length;
-      setMode(light > dark ? 'over-light' : 'over-dark');
+      for (const el of bands) {
+        const r = el.getBoundingClientRect();
+        if (r.top <= y && r.bottom >= y) {
+          const tone = el.dataset.headerTone;
+          if (tone === 'light' || tone === 'dark') {
+            const split = Number(el.dataset.headerToneSplit);
+            const resolved = split > 0 && (y - r.top) / r.height > split ? (tone === 'light' ? 'dark' : 'light') : tone;
+            setMode(resolved === 'light' ? 'over-light' : 'over-dark');
+            return;
+          }
+          setMode('over-dark');
+          return;
+        }
+      }
+      setMode('over-dark');
     };
+
     const schedule = () => {
-      window.clearTimeout(trailing);
-      if (performance.now() - last > 60) update();
-      trailing = window.setTimeout(update, 80);
+      if (!raf) raf = requestAnimationFrame(update);
     };
     update();
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     return () => {
-      window.clearTimeout(trailing);
+      cancelAnimationFrame(raf);
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
     };

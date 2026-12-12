@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import { Copy, Droplets, GraduationCap, Map as MapIcon, Navigation, RotateCw, Send, Stethoscope, Thermometer, Wind, X } from 'lucide-react';
 
-import { addCartoBasemap } from '@/lib/basemap';
+import {
+  BASEMAP_LABELS_LAYER_ID,
+  boundsToLngLatBounds,
+  createDarkMapStyle,
+  ringToGeoJson,
+} from '@/lib/basemap';
 import { fetchCurrentWeather, type CurrentWeather } from '@/data/weatherApi';
 import { fetchFacilitiesInPolygon, FACILITY_LIMIT, type Facility } from '@/data/facilitiesApi';
 import { haversineKm } from '@/lib/aoi';
@@ -45,21 +50,133 @@ function ConeMap({ cone, facilities }: { cone: HazeConeGeometry; facilities: Loc
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!ref.current) return;
-    const map = L.map(ref.current, { zoomControl: true, attributionControl: true, scrollWheelZoom: false });
-    addCartoBasemap(map, { labels: true, maxZoom: 16 });
-    [...cone.bands].reverse().forEach((b) =>
-      L.polygon(b.polygon, { color: BAND_COLORS[b.hours], weight: 1, fillColor: BAND_COLORS[b.hours], fillOpacity: 0.22 })
-        .bindTooltip(`${b.hours} h · up to ${Math.round(b.toKm)} km`)
-        .addTo(map),
-    );
-    L.circleMarker(cone.origin, { radius: 6, color: '#fff', weight: 2, fillColor: '#d9831c', fillOpacity: 1 }).bindTooltip('Hotspot').addTo(map);
-    facilities.forEach((f) =>
-      L.circleMarker([f.lat, f.lng], { radius: 4, color: '#000', weight: 1, fillColor: KIND_COLORS[f.kind], fillOpacity: 0.95 })
-        .bindTooltip(`${f.name} · ${Math.round(f.distKm)} km`)
-        .addTo(map),
-    );
-    map.fitBounds(L.latLngBounds(cone.outline), { padding: [16, 16] });
+    const map = new maplibregl.Map({
+      container: ref.current,
+      style: createDarkMapStyle({ labels: true }),
+      scrollZoom: false,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    map.fitBounds(boundsToLngLatBounds(cone.outline), { padding: 16, duration: 0 });
+
+    const tooltip = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
+
+    map.once('style.load', () => {
+      const beforeLabels = map.getLayer(BASEMAP_LABELS_LAYER_ID) ? BASEMAP_LABELS_LAYER_ID : undefined;
+
+      map.addSource('cone-bands', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [...cone.bands].reverse().map((b) => ({
+            type: 'Feature',
+            geometry: { type: 'Polygon', coordinates: [ringToGeoJson(b.polygon)] },
+            properties: {
+              color: BAND_COLORS[b.hours],
+              tip: `${b.hours} h · up to ${Math.round(b.toKm)} km`,
+            },
+          })),
+        },
+      });
+      map.addLayer(
+        {
+          id: 'cone-bands-fill',
+          type: 'fill',
+          source: 'cone-bands',
+          paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.22 },
+        },
+        beforeLabels,
+      );
+      map.addLayer(
+        {
+          id: 'cone-bands-line',
+          type: 'line',
+          source: 'cone-bands',
+          paint: { 'line-color': ['get', 'color'], 'line-width': 1 },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('cone-origin', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [cone.origin[1], cone.origin[0]] },
+              properties: { tip: 'Hotspot' },
+            },
+          ],
+        },
+      });
+      map.addLayer(
+        {
+          id: 'cone-origin-layer',
+          type: 'circle',
+          source: 'cone-origin',
+          paint: {
+            'circle-radius': 6,
+            'circle-color': '#d9831c',
+            'circle-stroke-color': '#ffffff',
+            'circle-stroke-width': 2,
+          },
+        },
+        beforeLabels,
+      );
+
+      map.addSource('cone-facilities', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: facilities.map((f) => ({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [f.lng, f.lat] },
+            properties: {
+              color: KIND_COLORS[f.kind],
+              tip: `${f.name} · ${Math.round(f.distKm)} km`,
+            },
+          })),
+        },
+      });
+      map.addLayer(
+        {
+          id: 'cone-facilities-layer',
+          type: 'circle',
+          source: 'cone-facilities',
+          paint: {
+            'circle-radius': 4,
+            'circle-color': ['get', 'color'],
+            'circle-opacity': 0.95,
+            'circle-stroke-color': '#000000',
+            'circle-stroke-width': 1,
+          },
+        },
+        beforeLabels,
+      );
+    });
+
+    const onMouseMove = (e: maplibregl.MapMouseEvent) => {
+      const layers = ['cone-origin-layer', 'cone-facilities-layer', 'cone-bands-fill'].filter((id) =>
+        map.getLayer(id),
+      );
+      if (layers.length === 0) return;
+      const hit = map.queryRenderedFeatures(e.point, { layers })[0];
+      if (!hit?.properties?.tip) {
+        tooltip.remove();
+        return;
+      }
+      tooltip.setLngLat(e.lngLat).setText(String(hit.properties.tip)).addTo(map);
+    };
+    const onMouseLeave = () => tooltip.remove();
+
+    map.on('mousemove', onMouseMove);
+    map.getCanvas().addEventListener('mouseleave', onMouseLeave);
+
     return () => {
+      tooltip.remove();
+      map.off('mousemove', onMouseMove);
+      map.getCanvas().removeEventListener('mouseleave', onMouseLeave);
       map.remove();
     };
   }, [cone, facilities]);

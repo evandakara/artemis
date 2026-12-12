@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import { ArrowLeft, CheckCircle2, FileDown, FileText, FileUp, Info, ShieldAlert, ShieldCheck } from 'lucide-react';
 
 import {
@@ -10,7 +10,7 @@ import {
 } from '@/lib/audit';
 import { auditCsv, auditSlug, auditStatementHtml } from '@/lib/auditReport';
 import { downloadText } from '@/lib/csvExport';
-import { addCartoBasemap } from '@/lib/basemap';
+import { boundsToLngLatBounds, createDarkMapStyle, ringToGeoJson } from '@/lib/basemap';
 import { useInView } from '@/lib/useInView';
 import { decodeAoi, type LatLng } from '@/lib/aoi';
 import { cn } from '@/lib/utils';
@@ -48,19 +48,110 @@ function AuditMap({ result }: { result: AuditResult }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!ref.current) return;
-    const map = L.map(ref.current, { scrollWheelZoom: false });
-    // The map needs a view before vector layers are added (Leaflet clips against it).
     const outlines = result.cells.map(cellOutline);
-    map.fitBounds(L.latLngBounds([...result.plot.ring, ...outlines.flat()]), { padding: [12, 12] });
-    addCartoBasemap(map);
-    outlines.forEach((o) => L.polygon(o, { color: '#9ca3af', weight: 1, dashArray: '3 3', fill: false, interactive: false }).addTo(map));
-    L.polygon(result.plot.ring, { color: '#d9831c', weight: 2, fillColor: '#d9831c', fillOpacity: 0.12 }).bindTooltip(result.plot.name).addTo(map);
-    (result.post.detections ?? []).forEach((d) =>
-      L.circleMarker([d.lat, d.lng], { radius: 3.5, color: '#000', weight: 1, fillColor: '#e31a1c', fillOpacity: 1 })
-        .bindTooltip(`${d.date} ${d.time} UTC · ${d.satellite} · ${d.frp.toFixed(1)} MW`)
-        .addTo(map),
-    );
+    const map = new maplibregl.Map({
+      container: ref.current,
+      style: createDarkMapStyle({ labels: false }),
+      scrollZoom: false,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    map.fitBounds(boundsToLngLatBounds([...result.plot.ring, ...outlines.flat()]), { padding: 12, duration: 0 });
+
+    const tooltip = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
+
+    map.once('style.load', () => {
+      map.addSource('audit-cells', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: outlines.map((o) => ({
+            type: 'Feature',
+            geometry: { type: 'Polygon', coordinates: [ringToGeoJson(o)] },
+            properties: {},
+          })),
+        },
+      });
+      map.addLayer({
+        id: 'audit-cells-line',
+        type: 'line',
+        source: 'audit-cells',
+        paint: {
+          'line-color': '#9ca3af',
+          'line-width': 1,
+          'line-dasharray': [3, 3],
+        },
+      });
+
+      map.addSource('audit-plot', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Polygon', coordinates: [ringToGeoJson(result.plot.ring)] },
+              properties: { tip: result.plot.name },
+            },
+          ],
+        },
+      });
+      map.addLayer({
+        id: 'audit-plot-fill',
+        type: 'fill',
+        source: 'audit-plot',
+        paint: { 'fill-color': '#d9831c', 'fill-opacity': 0.12 },
+      });
+      map.addLayer({
+        id: 'audit-plot-line',
+        type: 'line',
+        source: 'audit-plot',
+        paint: { 'line-color': '#d9831c', 'line-width': 2 },
+      });
+
+      map.addSource('audit-detections', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: (result.post.detections ?? []).map((d) => ({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [d.lng, d.lat] },
+            properties: { tip: `${d.date} ${d.time} UTC · ${d.satellite} · ${d.frp.toFixed(1)} MW` },
+          })),
+        },
+      });
+      map.addLayer({
+        id: 'audit-detections-layer',
+        type: 'circle',
+        source: 'audit-detections',
+        paint: {
+          'circle-radius': 3.5,
+          'circle-color': '#e31a1c',
+          'circle-stroke-color': '#000000',
+          'circle-stroke-width': 1,
+        },
+      });
+    });
+
+    const onMouseMove = (e: maplibregl.MapMouseEvent) => {
+      const layers = ['audit-detections-layer', 'audit-plot-fill'].filter((id) => map.getLayer(id));
+      if (layers.length === 0) return;
+      const hit = map.queryRenderedFeatures(e.point, { layers })[0];
+      if (!hit?.properties?.tip) {
+        tooltip.remove();
+        return;
+      }
+      tooltip.setLngLat(e.lngLat).setText(String(hit.properties.tip)).addTo(map);
+    };
+    const onMouseLeave = () => tooltip.remove();
+
+    map.on('mousemove', onMouseMove);
+    map.getCanvas().addEventListener('mouseleave', onMouseLeave);
+
     return () => {
+      tooltip.remove();
+      map.off('mousemove', onMouseMove);
+      map.getCanvas().removeEventListener('mouseleave', onMouseLeave);
       map.remove();
     };
   }, [result]);

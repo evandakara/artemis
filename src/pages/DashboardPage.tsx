@@ -25,7 +25,7 @@ import { AboutModal } from '@/components/AboutModal';
 import { ImpactHub } from '@/components/impact/ImpactHub';
 import { HazeConeLayer } from '@/components/impact/HazeConeLayer';
 import type { HazeConeGeometry } from '@/lib/hazeCone';
-import type { Map as LeafletMap } from 'leaflet';
+import type { Map as MapLibreMap } from 'maplibre-gl';
 
 export function DashboardPage() {
   return (
@@ -44,7 +44,7 @@ function Dashboard() {
   const [liveData, setLiveData] = useState<LiveFireData | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [, setCurrentLocation] = useState('Indonesia');
-  const [mapInstance, setMapInstance] = useState<LeafletMap | null>(null);
+  const [mapInstance, setMapInstance] = useState<MapLibreMap | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -84,13 +84,13 @@ function Dashboard() {
     setInspect(null);
   }, []);
 
-  const handleMapReady = useCallback((map: LeafletMap) => {
+  const handleMapReady = useCallback((map: MapLibreMap) => {
     setMapInstance(map);
   }, []);
 
   const handleViewDonationLocation = useCallback((latitude: number, longitude: number, zoom: number) => {
     setImpactTarget(null);
-    mapInstance?.flyTo([latitude, longitude], zoom, { duration: 1.5 });
+    mapInstance?.flyTo({ center: [longitude, latitude], zoom, duration: 1500 });
   }, [mapInstance]);
 
   const liveSummary = useMemo(

@@ -1,23 +1,83 @@
 import { useEffect } from 'react';
-import L from 'leaflet';
+import maplibregl from 'maplibre-gl';
 import { X } from 'lucide-react';
 
+import {
+  BASEMAP_LABELS_LAYER_ID,
+  boundsToLngLatBounds,
+  onStyleReady,
+  ringToGeoJson,
+  safeRemoveLayer,
+  safeRemoveSource,
+} from '@/lib/basemap';
 import { BAND_COLORS, type HazeConeGeometry } from '@/lib/hazeCone';
 
 /** Draws the Impact Hub's downwind smoke cone on the dashboard map. */
-export function HazeConeLayer({ map, cone, onClear }: { map: L.Map | null; cone: HazeConeGeometry; onClear: () => void }) {
+export function HazeConeLayer({
+  map,
+  cone,
+  onClear,
+}: {
+  map: maplibregl.Map | null;
+  cone: HazeConeGeometry;
+  onClear: () => void;
+}) {
   useEffect(() => {
     if (!map) return;
-    if (!map.getPane('hazePane')) map.createPane('hazePane').style.zIndex = '410';
-    const group = L.featureGroup();
-    [...cone.bands].reverse().forEach((b) =>
-      L.polygon(b.polygon, { pane: 'hazePane', color: BAND_COLORS[b.hours], weight: 1, fillColor: BAND_COLORS[b.hours], fillOpacity: 0.2, interactive: false }).addTo(group),
-    );
-    group.addTo(map);
+
+    const data: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: [...cone.bands].reverse().map((b) => ({
+        type: 'Feature',
+        geometry: { type: 'Polygon', coordinates: [ringToGeoJson(b.polygon)] },
+        properties: { color: BAND_COLORS[b.hours] },
+      })),
+    };
+
+    const cancel = onStyleReady(map, () => {
+      const beforeId = map.getLayer('live-modis-layer')
+        ? 'live-modis-layer'
+        : map.getLayer(BASEMAP_LABELS_LAYER_ID)
+          ? BASEMAP_LABELS_LAYER_ID
+          : undefined;
+
+      if (map.getSource('haze-cone')) {
+        (map.getSource('haze-cone') as maplibregl.GeoJSONSource).setData(data);
+      } else {
+        map.addSource('haze-cone', { type: 'geojson', data });
+      }
+      if (!map.getLayer('haze-cone-fill')) {
+        map.addLayer(
+          {
+            id: 'haze-cone-fill',
+            type: 'fill',
+            source: 'haze-cone',
+            paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.2 },
+          },
+          beforeId,
+        );
+      }
+      if (!map.getLayer('haze-cone-line')) {
+        map.addLayer(
+          {
+            id: 'haze-cone-line',
+            type: 'line',
+            source: 'haze-cone',
+            paint: { 'line-color': ['get', 'color'], 'line-width': 1 },
+          },
+          beforeId,
+        );
+      }
+    });
+
     map.getContainer().scrollIntoView({ behavior: 'smooth', block: 'center' });
-    map.flyToBounds(L.latLngBounds(cone.outline), { padding: [40, 40], duration: 1.2 });
+    map.fitBounds(boundsToLngLatBounds(cone.outline), { padding: 40, duration: 1200 });
+
     return () => {
-      group.remove();
+      cancel();
+      safeRemoveLayer(map, 'haze-cone-line');
+      safeRemoveLayer(map, 'haze-cone-fill');
+      safeRemoveSource(map, 'haze-cone');
     };
   }, [map, cone]);
 

@@ -2,12 +2,10 @@
 // from NASA's public rendering, recoloured to the KARHUTLA palette. No downloaded assets:
 // foil and solar-cell surfaces are drawn on canvases at load. Purely decorative.
 //
-// It slowly orbits the hero Earth and passes behind it. This canvas sits on top of the
-// EarthHero canvas, extended upward, and uses the same camera framing (same fov, position
-// and pixel scale, via setViewOffset), so the globe's outline is known in this scene.
-// The satellite is never cut by the globe: each frame it is tested as a whole against the
-// globe as seen from the camera. In front it draws whole; behind the limb it fades out.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+// In the hero, HeroSatelliteScene renders inside EarthHero's shared WebGL Canvas so the
+// hardware depth buffer naturally occludes the spacecraft behind the Earth with zero
+// extra WebGL contexts or material transparency toggles.
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -15,13 +13,8 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 // Seen from below and in front, like NASA's rendering: foil plate and dish toward the
 // viewer, the solar array reaching away to the left.
 const BASE_YAW = 0.95;
-// Must match EarthHero: globe radius, centre and camera.
-const EARTH_R = 3;
-const EARTH_Y = -2.62;
 const CAM_Z = 5;
 const FOV = 35;
-/** EarthHero's canvas is this share of this canvas's height (both bottom-aligned); ArtemisLanding sizes this one at 161.3%. */
-const EARTH_SHARE = 0.62;
 // Orbit: a ring around the globe's upper cap, tilted a little. It crosses in front of the
 // Earth below the live count, then sets behind the globe. One lap every ORBIT_S seconds.
 const ORBIT_Y = -0.32;
@@ -29,9 +22,6 @@ const ORBIT_R = 2.15;
 const ORBIT_TILT = 0.12;
 const ORBIT_S = 90;
 const SAT_SCALE = 0.21;
-const GLOBE = new THREE.Vector3(0, EARTH_Y, 0);
-/** Width (world units) of the band past the limb where the satellite fades out. */
-const LIMB_FADE = 0.45;
 const BASE_PITCH = -0.36;
 const BASE_ROLL = 0.05;
 /** About modal: the satellite on its own, larger, centred on its bounding box. */
@@ -133,8 +123,6 @@ function Spacecraft({ reducedMotion, showcase = false }: { reducedMotion: boolea
   const drift = useRef(0);
   // Start just right of centre, on the front of the ring, heading right.
   const theta = useRef(1.25);
-  const fade = useRef(1);
-  const [sat, cam, dir, oc] = useMemo(() => [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], []);
   const mats = useMemo(() => {
     const foil = foilTexture([217, 131, 28], 3);
     const rust = foilTexture([158, 67, 36], 11);
@@ -203,34 +191,6 @@ function Spacecraft({ reducedMotion, showcase = false }: { reducedMotion: boolea
     g.rotation.x += (BASE_PITCH - py * 0.28 - g.rotation.x) * k;
     g.rotation.z += (BASE_ROLL - px * 0.08 - g.rotation.z) * k;
     g.position.y = reducedMotion ? 0 : Math.sin(t * 0.55) * 0.05;
-
-    // Is the satellite hidden by the globe, seen from the camera? Ray camera → satellite:
-    // if it passes through the sphere before reaching the satellite, the satellite is behind.
-    // Near the limb the fade is soft, so it slips behind the Earth instead of popping.
-    if (o) {
-      o.getWorldPosition(sat);
-      cam.copy(state.camera.position);
-      dir.subVectors(sat, cam);
-      const tSat = dir.length();
-      dir.divideScalar(tSat);
-      oc.subVectors(cam, GLOBE);
-      const b = oc.dot(dir);
-      const perp = Math.sqrt(Math.max(0, oc.lengthSq() - b * b));
-      const tNear = -b - Math.sqrt(Math.max(0, EARTH_R * EARTH_R - perp * perp));
-      const behind = perp < EARTH_R + LIMB_FADE && tSat > tNear;
-      const target = behind ? THREE.MathUtils.smoothstep(perp, EARTH_R - 0.05, EARTH_R + LIMB_FADE) : 1;
-      fade.current += (target - fade.current) * Math.min(1, delta * 8);
-      const f = fade.current;
-      o.visible = f > 0.01;
-      const transparent = f < 0.995;
-      for (const m of Object.values(mats)) {
-        if (m.transparent !== transparent) {
-          m.transparent = transparent;
-          m.needsUpdate = true;
-        }
-        m.opacity = f;
-      }
-    }
   });
 
   const box = (args: [number, number, number], pos: [number, number, number], mat: THREE.Material, rot?: [number, number, number]) => (
@@ -318,25 +278,6 @@ function Spacecraft({ reducedMotion, showcase = false }: { reducedMotion: boolea
   );
 }
 
-/**
- * Camera matching EarthHero's: same fov and position, framed for a canvas EARTH_SHARE as
- * tall, then extended upward with setViewOffset so pixels line up with the globe below.
- */
-function CameraRig() {
-  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
-  const size = useThree((s) => s.size);
-  useLayoutEffect(() => {
-    const h = size.height * EARTH_SHARE;
-    camera.fov = FOV;
-    camera.position.set(0, 0, CAM_Z);
-    camera.aspect = size.width / h;
-    camera.setViewOffset(size.width, h, 0, h - size.height, size.width, size.height);
-    camera.updateProjectionMatrix();
-  }, [camera, size]);
-  return null;
-}
-
-
 /** True while the element is on screen and the tab is visible, so the canvas can pause. */
 function useRenderWhileVisible(ref: React.RefObject<HTMLElement>) {
   const [visible, setVisible] = useState(true);
@@ -369,6 +310,17 @@ function Lights() {
   );
 }
 
+/** Mounted inside EarthHero's shared WebGL Canvas so Earth and spacecraft share one depth buffer. */
+export function HeroSatelliteScene({ reducedMotion }: { reducedMotion: boolean }) {
+  return (
+    <>
+      <Env />
+      <Lights />
+      <Spacecraft reducedMotion={reducedMotion} />
+    </>
+  );
+}
+
 /** The satellite on its own (About modal): centred, larger, leaning toward the pointer. */
 export function SatelliteShowcase({ className }: { className?: string }) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -378,7 +330,7 @@ export function SatelliteShowcase({ className }: { className?: string }) {
     <div ref={wrapRef} className={className}>
       <Canvas
         frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
+        dpr={Math.min(1.5, window.devicePixelRatio || 1)}
         camera={{ position: [0, 0, CAM_Z], fov: FOV }}
         gl={{ antialias: true, alpha: true }}
         eventSource={document.body}
@@ -388,32 +340,6 @@ export function SatelliteShowcase({ className }: { className?: string }) {
         <Env />
         <Lights />
         <Spacecraft reducedMotion={reducedMotion} showcase />
-      </Canvas>
-    </div>
-  );
-}
-
-/** Rendered only on the landing hero; pauses when the hero is off screen or the tab is hidden. */
-export default function ViirsSatellite() {
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const visible = useRenderWhileVisible(wrapRef);
-  const reducedMotion = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches, []);
-
-  return (
-    <div ref={wrapRef} className="h-full w-full">
-      <Canvas
-        frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
-        camera={{ position: [0, 0, CAM_Z], fov: FOV, manual: true }}
-        gl={{ antialias: true, alpha: true }}
-        eventSource={document.body}
-        eventPrefix="client"
-        aria-hidden
-      >
-        <CameraRig />
-        <Env />
-        <Lights />
-        <Spacecraft reducedMotion={reducedMotion} />
       </Canvas>
     </div>
   );
