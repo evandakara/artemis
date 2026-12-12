@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { lazy, Suspense, useState, useMemo, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Flame, ExternalLink, Database } from 'lucide-react';
 import artemisWordmark from '@/logo & team/artemis-wordmark-light.png';
@@ -13,19 +13,25 @@ import type { FireHotspot } from '@/types';
 import { aoiContains, aoiToRegion, archiveCell, encodeAoi, type Aoi } from '@/lib/aoi';
 import { FiltersProvider, useFilters } from '@/state/filters';
 import { ControlBar } from '@/components/ControlBar';
-import { BurningCalendar } from '@/components/BurningCalendar';
-
-import { ArchiveMapLayers } from '@/components/ArchiveMapLayers';
-import { HotspotInspector, type InspectTarget } from '@/components/HotspotInspector';
+import type { InspectTarget } from '@/components/HotspotInspector';
 import { MONTH_LABELS } from '@/data/historyApi';
 import { currentYearMonth, ymKey } from '@/state/yearMonth';
 import { LiveEarlyWarningPanel } from '@/components/LiveEarlyWarningPanel';
 import { FireMap } from '@/components/FireMap';
-import { AboutModal } from '@/components/AboutModal';
-import { ImpactHub } from '@/components/impact/ImpactHub';
-import { HazeConeLayer } from '@/components/impact/HazeConeLayer';
+import { ResearchAccordion, type ResearchPanel } from '@/components/research/ResearchAccordion';
 import type { HazeConeGeometry } from '@/lib/hazeCone';
 import type { Map as LeafletMap } from 'leaflet';
+
+// Everything below loads on demand (AGENTS.md section 5): research tools when their panel
+// opens, the inspector and Impact Hub when a hotspot is clicked, About when it is opened.
+const BurningCalendar = lazy(() => import('@/components/BurningCalendar').then((m) => ({ default: m.BurningCalendar })));
+const ArchiveMapLayers = lazy(() => import('@/components/ArchiveMapLayers').then((m) => ({ default: m.ArchiveMapLayers })));
+const HazeConeLayer = lazy(() => import('@/components/impact/HazeConeLayer').then((m) => ({ default: m.HazeConeLayer })));
+const HazePanel = lazy(() => import('@/components/impact/HazePanel'));
+const ForensicsPanel = lazy(() => import('@/components/impact/ForensicsPanel'));
+const HotspotInspector = lazy(() => import('@/components/HotspotInspector').then((m) => ({ default: m.HotspotInspector })));
+const ImpactHub = lazy(() => import('@/components/impact/ImpactHub').then((m) => ({ default: m.ImpactHub })));
+const AboutModal = lazy(() => import('@/components/AboutModal').then((m) => ({ default: m.AboutModal })));
 
 export function DashboardPage() {
   return (
@@ -36,11 +42,17 @@ export function DashboardPage() {
 }
 
 function Dashboard() {
-  const { aoi, setFilters, drawMode, setDrawMode, focus } = useFilters();
+  const { aoi, setFilters, drawMode, setDrawMode, focus, open, togglePanel } = useFilters();
   const region = useMemo(() => aoiToRegion(aoi), [aoi]);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [showAllRegions, setShowAllRegions] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
+  // Mount About on first open only, then keep it mounted so its close animation still plays.
+  const [aboutMounted, setAboutMounted] = useState(false);
+  const openAbout = useCallback(() => {
+    setAboutMounted(true);
+    setIsAboutOpen(true);
+  }, []);
   const [liveData, setLiveData] = useState<LiveFireData | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [, setCurrentLocation] = useState('Indonesia');
@@ -110,6 +122,69 @@ function Dashboard() {
     [liveSummary, region],
   );
 
+  // Archive layers (hex cells, static-source mask, pixel footprints) load with their panel, or
+  // as soon as a calendar month is picked, since that month is drawn from the archive.
+  const showArchiveLayers = open.includes('archive') || focus !== null;
+  const auditHref = aoi.kind === 'polygon' ? `/audit?poly=${encodeAoi(aoi).poly}` : '/audit';
+  const researchPanels: ResearchPanel[] = [
+    {
+      id: 'calendar',
+      title: 'Burning calendar 2000–2026',
+      summary: 'Monthly burning activity for the selected area on one harmonized MODIS + VIIRS scale, with anomalies and CSV export.',
+      tag: 'Archive · Indonesia',
+      primary: true,
+      flush: true,
+      content: <BurningCalendar />,
+    },
+    {
+      id: 'archive',
+      title: 'Archive map layers',
+      summary: 'Draws harmonized H3 cells, the static industrial and volcanic heat mask and pixel footprints on the map.',
+      tag: 'Archive · Indonesia',
+      content: (
+        <p className="max-w-2xl text-sm leading-6 text-white/65">
+          The layers are on the map while this panel is open. Use the period, colour ramp and mask controls in the bar
+          above; zoom to level 9 or closer to see each detection&rsquo;s pixel footprint.
+        </p>
+      ),
+    },
+    {
+      id: 'haze',
+      title: 'Downwind haze shield',
+      summary: 'Smoke cone from live wind, and the schools and clinics inside it.',
+      tag: 'Live · worldwide',
+      content: <HazePanel coneActive={hazeCone !== null} onClearCone={() => setHazeCone(null)} />,
+    },
+    {
+      id: 'forensics',
+      title: 'Hotspot forensics',
+      summary: 'Signature score and national rank for recurring burn cells.',
+      tag: 'Archive · Indonesia',
+      content: <ForensicsPanel />,
+    },
+    {
+      id: 'impact',
+      title: 'Impact hub and EUDR audit',
+      summary: 'Turn a hotspot into an action, or check a plot against the 2020-12-31 EUDR cutoff.',
+      content: (
+        <div className="flex flex-wrap gap-2">
+          <Link
+            to={`/impact?lat=${region.center[0].toFixed(4)}&lng=${region.center[1].toFixed(4)}`}
+            className="rounded-md border border-white/[0.16] px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-white/75 transition-colors hover:bg-white/[0.06]"
+          >
+            Impact hub for this area
+          </Link>
+          <Link
+            to={auditHref}
+            className="rounded-md border border-white/[0.16] px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-white/75 transition-colors hover:border-accent-400/40 hover:text-accent-200"
+          >
+            {aoi.kind === 'polygon' ? 'Audit the drawn polygon' : 'Open the EUDR audit'}
+          </Link>
+        </div>
+      ),
+    },
+  ];
+
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-white/90 font-sans">
       {/* ─── Header ─── */}
@@ -164,14 +239,14 @@ function Dashboard() {
               <ExternalLink className="h-3 w-3" />
             </a>
             <Link
-              to={aoi.kind === 'polygon' ? `/audit?poly=${encodeAoi(aoi).poly}` : '/audit'}
+              to={auditHref}
               title={aoi.kind === 'polygon' ? 'Audit the drawn polygon' : 'Open the EUDR audit portal'}
               className="rounded-md border border-white/[0.14] px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-white/60 transition-colors hover:border-accent-400/40 hover:text-accent-200"
             >
               EUDR Audit
             </Link>
             <button
-              onClick={() => setIsAboutOpen(true)}
+              onClick={openAbout}
               className="rounded-md border border-white/[0.16] px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-white/75 transition-colors hover:bg-white/[0.06]"
             >
               About Artemis
@@ -179,7 +254,7 @@ function Dashboard() {
           </div>
 
           <button
-            onClick={() => setIsAboutOpen(true)}
+            onClick={openAbout}
             className="rounded-md border border-white/[0.16] px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-white/75 transition-colors hover:bg-white/[0.06] lg:hidden"
           >
             About
@@ -247,8 +322,12 @@ function Dashboard() {
               onMapReady={handleMapReady}
               onInspect={inspectLive}
             >
-              <ArchiveMapLayers map={mapInstance} liveHotspots={archiveFocus ? [] : liveInAoi} onInspect={setInspect} />
-              {hazeCone && <HazeConeLayer map={mapInstance} cone={hazeCone} onClear={() => setHazeCone(null)} />}
+              <Suspense fallback={null}>
+                {showArchiveLayers && <ArchiveMapLayers map={mapInstance} liveHotspots={archiveFocus ? [] : liveInAoi} onInspect={setInspect} />}
+              </Suspense>
+              <Suspense fallback={null}>
+                {hazeCone && <HazeConeLayer map={mapInstance} cone={hazeCone} onClear={() => setHazeCone(null)} />}
+              </Suspense>
             </FireMap>
           </div>
           <aside className="space-y-3">
@@ -286,9 +365,7 @@ function Dashboard() {
           </div>
         )}
 
-        <div className="mt-3">
-          <BurningCalendar />
-        </div>
+        <ResearchAccordion panels={researchPanels} open={open} onToggle={togglePanel} />
 
 
         {/* Donations live in the Impact Hub (Branch 1); the news feed is on the landing page. */}
@@ -318,30 +395,37 @@ function Dashboard() {
         </footer>
       </main>
 
-      {inspect && (
-        <HotspotInspector
-          target={inspect}
-          onClose={closeInspector}
-          todayHotspots={liveInAoi}
-          previousDayHotspots={liveData?.previousDayHotspots ?? []}
-          onOpenImpact={(origin) => {
-            setImpactOrigin(origin);
-            setImpactTarget(inspect);
-          }}
-        />
-      )}
-      {impactTarget && (
-        <ImpactHub
-          variant="modal"
-          target={impactTarget}
-          origin={impactOrigin}
-          liveHotspots={(liveData?.viirsHotspots ?? []).concat(liveData?.modisHotspots ?? [])}
-          onClose={closeImpact}
-          onShowCone={showCone}
-          onViewLocation={handleViewDonationLocation}
-        />
-      )}
-      <AboutModal isOpen={isAboutOpen} onClose={() => setIsAboutOpen(false)} />
+      {/* One boundary each, so loading the Impact Hub never blanks an open inspector. */}
+      <Suspense fallback={null}>
+        {inspect && (
+          <HotspotInspector
+            target={inspect}
+            onClose={closeInspector}
+            todayHotspots={liveInAoi}
+            previousDayHotspots={liveData?.previousDayHotspots ?? []}
+            onOpenImpact={(origin) => {
+              setImpactOrigin(origin);
+              setImpactTarget(inspect);
+            }}
+          />
+        )}
+      </Suspense>
+      <Suspense fallback={null}>
+        {impactTarget && (
+          <ImpactHub
+            variant="modal"
+            target={impactTarget}
+            origin={impactOrigin}
+            liveHotspots={(liveData?.viirsHotspots ?? []).concat(liveData?.modisHotspots ?? [])}
+            onClose={closeImpact}
+            onShowCone={showCone}
+            onViewLocation={handleViewDonationLocation}
+          />
+        )}
+      </Suspense>
+      <Suspense fallback={null}>
+        {aboutMounted && <AboutModal isOpen={isAboutOpen} onClose={() => setIsAboutOpen(false)} />}
+      </Suspense>
     </div>
   );
 }

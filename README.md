@@ -219,7 +219,7 @@ Changing a key in **Settings → Environment Variables** takes effect on the nex
 
 ```
 api/                  Vercel functions (thin wrappers)
-server/handlers.ts    Proxy logic shared by the functions and the Vite dev server
+server/handlers/      One proxy file per route, shared by the functions and the Vite dev server
 pipeline/             Python archive pipeline and method notes
 public/data/          Processed archive (calendar, hex, points, forensics, static)
 src/pages/            Landing, Dashboard, Impact, Audit

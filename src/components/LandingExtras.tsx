@@ -331,7 +331,7 @@ export function FeaturePreviews({ onOpen }: { onOpen: (path: string) => void }) 
       title: 'One record from two sensor generations',
       body: 'VIIRS sees about four times more fire pixels than MODIS. Artemis scales VIIRS to MODIS-equivalent fire cell-days, so 2001 compares with 2026.',
       visual: <HarmonizationChart />,
-      cta: ['Open the burning calendar', '/dashboard'],
+      cta: ['Open the burning calendar', '/dashboard?open=calendar'],
     },
     {
       icon: Fingerprint,

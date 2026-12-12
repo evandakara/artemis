@@ -18,10 +18,10 @@ Evan is the coordinator and also owns area 6. Usernames marked "to confirm" are 
 
 | Area | Owner | GitHub | Files and folders owned (exclusive) |
 |---|---|---|---|
-| Coordinator | Evan (also owner 6) | `evandakara` | Locked files (section 3), `src/components/ui/**`, `src/lib/{utils,localStore,useInView,platforms,glassParams}.ts`, `src/types/index.ts` (re-exports only), `src/vendor/**`, `src/vite-env.d.ts`, `.github/**`, `AGENTS.md` |
-| 1 · Data pipeline | Ellvis | `ellviscs` | `pipeline/**`, `public/data/**`, `src/data/historyApi.ts` |
-| 2 · API and services | Jonathan | _to confirm_ | `api/**`, `server/**`, `services/**`, `src/data/{firmsApi,weatherApi,facilitiesApi,passApi,newsDataApi,locationApi}.ts` |
-| 3 · Map and spatial layers | Fadhil | `fadhilmauludi` | `src/components/{FireMap,ArchiveMapLayers,LiveEarlyWarningPanel,RegionSelector,WeatherInfoCard,SatelliteComparison}.tsx`, `src/lib/{aoi,basemap,frpStyle,geo}.ts`, `src/leaflet-theme.css` |
+| Coordinator | Evan (also owner 6) | `evandakara` | Locked files (section 3), `src/components/ui/**`, `src/lib/{utils,localStore,useInView,platforms,glassParams}.ts`, `src/types/index.ts` (re-exports only), `src/components/research/**`, `src/vendor/**`, `src/vite-env.d.ts`, `.github/**`, `AGENTS.md` |
+| 1 · Data pipeline | Ellvis | `ellviscs` | `pipeline/**`, `public/data/**`, `src/data/historyApi.ts`, `src/types/archive.ts` |
+| 2 · API and services | Jonathan | _to confirm_ | `api/**`, `server/**`, `services/**`, `src/data/{firmsApi,weatherApi,facilitiesApi,passApi,newsDataApi,locationApi}.ts`, `src/types/firms.ts` |
+| 3 · Map and spatial layers | Fadhil | `fadhilmauludi` | `src/components/{FireMap,ArchiveMapLayers,LiveEarlyWarningPanel,RegionSelector,WeatherInfoCard,SatelliteComparison}.tsx`, `src/lib/{aoi,basemap,frpStyle,geo}.ts`, `src/leaflet-theme.css`, `src/types/map.ts` |
 | 4 · Burning calendar and export | Firz | _to confirm_ | `src/components/{BurningCalendar,ControlBar}.tsx`, `src/lib/{calendarData,colorRamps,csvExport}.ts` |
 | 5 · Inspector and Impact Hub | Desanda | _to confirm_ | `src/components/HotspotInspector.tsx`, `src/components/impact/**`, `src/components/{DonationCard,DonationWidget,FireCampaignCard}.tsx`, `src/pages/ImpactPage.tsx`, `src/lib/{dossier,hazeCone}.ts`, `src/data/{regions,donationApi,fireCampaigns}.ts` |
 | 6 · Landing and EUDR audit | Evan | `evandakara` | `src/components/landing/**`, `src/components/about/**`, `src/components/{ArtemisLanding,LandingExtras,NewsSlider,AboutModal,LiquidGlass}.tsx`, `src/pages/{LandingPage,AuditPage}.tsx`, `src/lib/{audit,auditReport}.ts`, `src/logo & team/**` |
@@ -65,46 +65,61 @@ coordinator until it is assigned.
 Contracts let owners work in parallel. Changing one needs the coordinator and every affected owner
 to agree in the pull request.
 
-- **Types per domain.** `src/types/index.ts` is split into `src/types/{firms,calendar,impact,audit,map}.ts`;
-  `index.ts` only re-exports. Each domain file is owned by that area's owner.
-- **API routes.** `server/handlers.ts` is split into `server/handlers/{firms,weather,tle,news}.ts`
-  (plus new routes such as `facilities` and `air`). One route per file.
-- **Live FIRMS response (draft, confirm in phase 0).** `/api/firms` returns compact JSON instead of raw
-  CSV and accepts `area=world` or `area=west,south,east,north`:
+- **Types per domain.** `src/types/index.ts` only re-exports, so `import ... from '@/types'` keeps
+  working. Domain files: `firms.ts` (area 2), `map.ts` (area 3), `archive.ts` (area 1). Other areas
+  add `src/types/<domain>.ts` when they need shared types and ask the coordinator to re-export it.
+- **API routes.** One file per route in `server/handlers/` (`firms`, `weather`, `news`, `tle`, plus
+  `shared.ts` for `ProxyResult`, `text` and `toResponse`). New routes such as `facilities` and `air`
+  get their own handler file and a thin wrapper in `api/`. Imports keep the `.js` extension
+  (Vercel runs them as Node ESM).
+- **Live FIRMS response (frozen).** `/api/firms` will return compact JSON instead of raw CSV and
+  accepts `area=world` or `area=west,south,east,north`. The columns are exactly the CSV columns the
+  app reads today:
   ```json
-  { "product": "VIIRS_NOAA21_NRT", "fields": ["lat", "lng", "frp", "conf", "date", "time", "dn"], "rows": [[-2.21, 113.92, 12.4, "n", "2026-12-12", "0612", "D"]] }
+  { "product": "VIIRS_NOAA21_NRT", "area": "world",
+    "fields": ["lat", "lng", "frp", "conf", "date", "time", "dn", "sat", "bright", "scan", "track"],
+    "rows": [[-2.21, 113.92, 12.4, "n", "2026-12-12", "0612", "D", "N21", 331.2, 0.41, 0.37]] }
   ```
-- **Archive hex tiles (draft, confirm in phase 0).** `public/data/hex/{year}/{h3res3}.json`, same
-  record shape as today's per-year file, filtered to that res-3 parent, plus `hex/index.json` listing
-  which tiles exist. Same pattern `forensics/` already uses.
-- **Research panels on the command center.** `DashboardPage.tsx` shows the light default view and a
-  "Research tools" accordion. Each panel is a default-exported component in the owner's own folder,
-  loaded with `React.lazy` only when opened. Open panels are kept in the URL (`?open=calendar,haze`).
+  Typed as `FirmsCompactResponse` in `src/types/firms.ts`. Area 2 switches the server and
+  `firmsApi.ts` together in one pull request.
+- **Archive hex tiles (frozen).** `public/data/hex/{year}/{h3res3}.json`, same record shape as
+  today's per-year file (`HexYear` in `historyApi.ts`) filtered to one H3 resolution-3 parent, plus
+  `public/data/hex/index.json` listing which tiles exist. Typed as `HexTileIndex` and `hexTilePath`
+  in `src/types/archive.ts`. Same pattern `forensics/` already uses.
+- **Research panels on the command center.** `DashboardPage.tsx` shows the light default view (map,
+  live hotspots, early warning, area picker) and a "Research tools" accordion
+  (`src/components/research/ResearchAccordion.tsx`). A panel's content only renders while it is
+  open, and `DashboardPage` lazy-imports each panel component, so its code downloads on first open.
+  Open panels live in the URL (`?open=calendar,haze`) through `useFilters().open` and
+  `togglePanel`; the id list is `src/state/researchPanels.ts`.
 
-  | Panel id | Component | Owner |
+  | Panel id | Content | Owner |
   |---|---|---|
-  | `calendar` | `BurningCalendar` (with period, colour ramp and mask controls moved inside it) | 4 |
-  | `archive` | `ArchiveMapLayers` toggle | 3 |
-  | `haze` | Haze Shield (cone and facilities) | 5 |
-  | `forensics` | Signature score and dossier | 5 |
-  | `impact` | Impact Hub and EUDR audit shortcuts | 5 and 6 |
+  | `calendar` | `BurningCalendar` | 4 |
+  | `archive` | `ArchiveMapLayers` on the map (also loads when a calendar month is picked) | 3 |
+  | `haze` | `src/components/impact/HazePanel.tsx` (phase 0 shell, default export) | 5 |
+  | `forensics` | `src/components/impact/ForensicsPanel.tsx` (phase 0 shell, default export) | 5 |
+  | `impact` | Links to the Impact Hub and the EUDR audit | coordinator |
+
+  Owners change what is inside their panel component freely. Changing a panel's props, adding a
+  panel or reordering them is an integration note for the coordinator. Moving the period, colour
+  ramp and mask controls from `ControlBar` into the calendar panel is area 4's call.
 
 ## 6. Phase 0 (coordinator, before parallel work starts)
 
 One commit series on `main`, then everyone branches from it.
 
 - [x] Agree owners (section 2). Still to do: confirm the GitHub logins marked "to confirm".
-- [ ] Install every package the tasks below need (expected: none for the quick wins; MapLibre,
-      deck.gl, DuckDB are deferred).
-- [ ] Split `src/types/index.ts` into domain files and `server/handlers.ts` into one file per route,
+- [x] Packages: none needed for the quick wins (MapLibre, deck.gl and DuckDB are deferred).
+- [x] Split `src/types/index.ts` into domain files and `server/handlers.ts` into one file per route,
       with no behaviour change.
-- [ ] Command center accordion: light default view (map, live hotspots, early warning, area picker);
-      lazy-load `BurningCalendar`, `ArchiveMapLayers`, `HazeConeLayer`, `HotspotInspector`, `ImpactHub`
-      and `AboutModal` (it pulls in the 3D satellite, about 820 KB). Keep the burning calendar panel
-      first and clearly visible: it is the core of the NASA challenge.
-- [ ] Freeze the contracts in section 5.
-- [ ] Add `.github/CODEOWNERS` from section 2 and a pull-request CI workflow running typecheck, lint
-      and build. Turn on branch protection for `main` (pull request required, CI must pass).
+- [x] Command center accordion with lazy panels; `BurningCalendar`, `ArchiveMapLayers`,
+      `HazeConeLayer`, `HotspotInspector`, `ImpactHub` and `AboutModal` load on demand. The burning
+      calendar panel is first and highlighted; landing links open it with `?open=calendar`.
+- [x] Freeze the contracts in section 5.
+- [x] `.github/CODEOWNERS` and `.github/workflows/ci.yml` (typecheck, lint, build on every pull request).
+- [ ] Repo settings (Evan, on GitHub): add the remaining collaborators, then protect `main`: pull
+      request required, "CI / Typecheck, lint, build" must pass, review from code owners.
 
 ## 7. Task backlog by owner
 

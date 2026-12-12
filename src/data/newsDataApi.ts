@@ -28,7 +28,7 @@ interface NewsDataResponse {
   }>;
 }
 
-// Server-side proxy holds the NewsData.io key (see server/handlers.ts).
+// Server-side proxy holds the NewsData.io key (see server/handlers/news.ts).
 const NEWS_PROXY_URL = '/api/news';
 const CACHE_KEY = 'artemis-newsdata-wildfire:v3';
 const CACHE_TTL_MS = 30 * 60 * 1000;

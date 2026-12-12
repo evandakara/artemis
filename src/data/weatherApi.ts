@@ -25,7 +25,7 @@ interface OpenWeatherResponse {
   }>;
 }
 
-// Server-side proxy holds the OpenWeatherMap key (see server/handlers.ts).
+// Server-side proxy holds the OpenWeatherMap key (see server/handlers/weather.ts).
 const WEATHER_PROXY_URL = '/api/weather';
 
 function isFiniteNumber(value: unknown): value is number {
