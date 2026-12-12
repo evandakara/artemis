@@ -2,16 +2,16 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { AlertTriangle, CalendarDays, Download, Eye, Flame, Info, Loader2, Table2, TrendingDown, TrendingUp } from 'lucide-react';
 
 import { MONTH_LABELS } from '@/data/historyApi';
-import { aoiLabel } from '@/lib/aoi';
+import { aoiLabel, type Aoi } from '@/lib/aoi';
 import {
   ARCHIVE_REGIONS,
   cellKey,
   describeAnomaly,
-  loadAoiCalendar,
   loadRegionCalendar,
   type CalendarCell,
   type CalendarData,
 } from '@/lib/calendarData';
+import type { CalendarWorkerRequest, CalendarWorkerResponse } from '@/lib/calendar.worker';
 import { RAMPS, rampColor, type RampId } from '@/lib/colorRamps';
 import { buildHotspotCsv, buildMonthlyCsv, downloadText, exportSlug } from '@/lib/csvExport';
 import { cn } from '@/lib/utils';
@@ -35,38 +35,96 @@ const TONE_CLASS = {
 const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
 const fmtSigned = (n: number, digits = 1) => `${n >= 0 ? '+' : '−'}${Math.abs(n).toFixed(digits)}`;
 
-function useCalendar(): LoadState {
-  const { aoi, maskStatic, mode } = useFilters();
+// structuredClone normally preserves Map; guard for older Safari where it may arrive as an array.
+function normalise(data: CalendarData): CalendarData {
+  if (data.cells instanceof Map) return data;
+  return { ...data, cells: new Map(data.cells as unknown as Array<[string, CalendarCell]>) };
+}
+
+function useAoiCalendarWorker(aoi: Aoi): LoadState {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
 
   useEffect(() => {
+    // Region AOIs never hit the worker — the caller handles them via loadRegionCalendar.
+    if (aoi.kind === 'region') return;
+    if (typeof Worker === 'undefined') {
+      // Fallback: main-thread aggregation.
+      let cancelled = false;
+      setState({ status: 'loading' });
+      import('@/lib/calendarData').then(({ loadAoiCalendar }) =>
+        loadAoiCalendar(aoi, (done, total) => {
+          if (!cancelled) setState({ status: 'loading', progress: `Aggregating hex grid · ${done}/${total} years` });
+        })
+          .then((data) => { if (!cancelled) setState({ status: 'ready', data: normalise(data) }); })
+          .catch((error: unknown) => {
+            if (!cancelled) setState({
+              status: 'error',
+              message: error instanceof Error ? error.message : 'The archive could not be loaded.',
+            });
+          }),
+      );
+      return () => { cancelled = true; };
+    }
+
     let cancelled = false;
-    const variant = maskStatic ? 'masked' : 'unmasked';
-    let job: Promise<CalendarData> | null = null;
+    let requestId = 0;
+    // Relative path, not `@/`: Vite does not expand the alias inside `new URL(...)`.
+    const worker = new Worker(new URL('../lib/calendar.worker.ts', import.meta.url), { type: 'module' });
+    setState({ status: 'loading' });
+    requestId += 1;
+    const id = requestId;
+    const message: CalendarWorkerRequest = { type: 'start', requestId: id, aoi };
+    worker.postMessage(message);
+
+    worker.onmessage = (event: MessageEvent<CalendarWorkerResponse>) => {
+      const msg = event.data;
+      if (msg.requestId !== id || cancelled) return;
+      if (msg.type === 'progress') {
+        setState({ status: 'loading', progress: `Aggregating hex grid · ${msg.done}/${msg.total} years` });
+      } else if (msg.type === 'done') {
+        setState({ status: 'ready', data: normalise(msg.data) });
+      } else {
+        setState({ status: 'error', message: msg.message });
+      }
+    };
+    worker.onerror = () => {
+      if (!cancelled) setState({ status: 'error', message: 'The archive worker crashed. Reload the page to try again.' });
+    };
+
+    return () => {
+      cancelled = true;
+      worker.terminate();
+    };
+  }, [aoi]);
+
+  return state;
+}
+
+function useCalendar(): LoadState {
+  const { aoi, maskStatic, mode } = useFilters();
+  const [state, setState] = useState<LoadState>({ status: 'loading' });
+  const aoiState = useAoiCalendarWorker(aoi);
+
+  useEffect(() => {
     if (aoi.kind === 'region') {
       if (!ARCHIVE_REGIONS.has(aoi.regionId)) {
         setState({ status: 'unsupported' });
         return;
       }
-      job = loadRegionCalendar(aoi.regionId, variant, mode);
-    } else {
-      job = loadAoiCalendar(aoi, (done, total) => {
-        if (!cancelled) setState({ status: 'loading', progress: `Aggregating hex grid · ${done}/${total} years` });
-      });
+      let cancelled = false;
+      const variant = maskStatic ? 'masked' : 'unmasked';
+      setState({ status: 'loading' });
+      loadRegionCalendar(aoi.regionId, variant, mode)
+        .then((data) => { if (!cancelled) setState({ status: 'ready', data }); })
+        .catch((error: unknown) => { if (!cancelled) setState({
+          status: 'error', message: error instanceof Error ? error.message : 'The archive could not be loaded.',
+        }); });
+      return () => { cancelled = true; };
     }
-    setState({ status: 'loading' });
-    job
-      .then((data) => !cancelled && setState({ status: 'ready', data }))
-      .catch((error: unknown) => !cancelled && setState({
-        status: 'error',
-        message: error instanceof Error ? error.message : 'The archive could not be loaded.',
-      }));
-    return () => {
-      cancelled = true;
-    };
+    return undefined;
   }, [aoi, maskStatic, mode]);
 
-  return state;
+  return aoi.kind === 'region' ? state : aoiState;
 }
 
 /** Log scale: fire counts span four orders of magnitude between quiet and El Niño months. */
