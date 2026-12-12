@@ -1,7 +1,7 @@
 // Landing page sections backed by real data: the telemetry ticker (meta.json + today's
 // FIRMS NRT), preview cards for harmonization, the forensic score and the Impact Hub,
 // and an optional tuning panel (/?tune=1) for the hero globe and the glass.
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowRight, Fingerprint, GitMerge, HandHeart, SlidersHorizontal } from 'lucide-react';
 
 import { LiquidGlass } from '@/components/LiquidGlass';
@@ -86,14 +86,28 @@ export function TelemetryStrip() {
 }
 
 /** Raw detections vs harmonized cell-days per year, each indexed to its 2001–2011 mean = 100. */
-function HarmonizationChart() {
+const HarmonizationChart = memo(function HarmonizationChart() {
   const [months, setMonths] = useState<MonthRecord[] | null>(null);
   const { ref, inView } = useInView<HTMLElement>(0.4, { repeat: true });
-  const [hover, setHover] = useState<number | null>(null);
   const [show, setShow] = useState({ raw: true, har: true });
+
+  // PERF: hover is driven entirely through refs + direct DOM writes. Previously every
+  // pointermove called setHover, which re-rendered the whole <figure> (two paths, grid,
+  // crosshair, caption) at pointer rate — the dominant cost when the chart was visible.
+  const svgRef = useRef<SVGSVGElement>(null);
+  const yearRef = useRef<HTMLSpanElement>(null);
+  const rawReadoutRef = useRef<HTMLElement>(null);
+  const harReadoutRef = useRef<HTMLElement>(null);
+  const crosshairRef = useRef<SVGGElement>(null);
+  const crossLineRef = useRef<SVGLineElement>(null);
+  const rawDotRef = useRef<SVGCircleElement>(null);
+  const harDotRef = useRef<SVGCircleElement>(null);
+  const hoverIndexRef = useRef<number | null>(null);
+
   useEffect(() => {
     fetchRegionCalendar('indonesia').then((c) => setMonths(c.variants.masked.months)).catch(() => setMonths(null));
   }, []);
+
   const series = useMemo(() => {
     if (!months) return null;
     const years = Array.from({ length: 2025 - 2001 + 1 }, (_, i) => 2001 + i);
@@ -113,62 +127,111 @@ function HarmonizationChart() {
     };
   }, [months]);
 
-  if (!series) return <div className="h-28 rounded-[4px] bg-black/[0.04]" aria-hidden />;
-  const w = 300;
-  const h = 110;
-  const max = Math.max(...(show.raw ? series.raw : []), ...(show.har ? series.har : []), 100);
-  const x = (i: number) => (i / (series.years.length - 1)) * w;
-  const y = (v: number) => h - (v / max) * (h - 6);
-  const path = (a: number[]) => a.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
-  const x2012 = x(2012 - 2001);
-  const n = series.years.length;
-  const pick = (clientX: number, el: SVGSVGElement) => {
+  // PERF: geometry + paths are memoised on [series, show] instead of rebuilt every render.
+  const geom = useMemo(() => {
+    if (!series) return null;
+    const w = 300;
+    const h = 110;
+    const n = series.years.length;
+    const max = Math.max(...(show.raw ? series.raw : []), ...(show.har ? series.har : []), 100);
+    const x = (i: number) => (i / (n - 1)) * w;
+    const y = (v: number) => h - (v / max) * (h - 6);
+    const path = (a: number[]) => a.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+    return {
+      w, h, n, x, y,
+      rawPath: path(series.raw),
+      harPath: path(series.har),
+      x2012: x(2012 - 2001),
+      y100: y(100),
+      rawY: series.raw.map(y),
+      harY: series.har.map(y),
+    };
+  }, [series, show]);
+
+  // PERF: one DOM-write routine used by pointer, keyboard and leave — no React state.
+  const updateHover = useCallback((i: number | null) => {
+    if (!geom || !series) return;
+    const crosshair = crosshairRef.current;
+    if (!crosshair) return;
+    if (i === null) {
+      crosshair.style.display = 'none';
+      hoverIndexRef.current = null;
+      return;
+    }
+    crosshair.style.display = '';
+    hoverIndexRef.current = i;
+    const xs = geom.x(i).toFixed(1);
+    crossLineRef.current?.setAttribute('x1', xs);
+    crossLineRef.current?.setAttribute('x2', xs);
+    if (rawDotRef.current) {
+      rawDotRef.current.setAttribute('cx', xs);
+      rawDotRef.current.setAttribute('cy', geom.rawY[i].toFixed(1));
+    }
+    if (harDotRef.current) {
+      harDotRef.current.setAttribute('cx', xs);
+      harDotRef.current.setAttribute('cy', geom.harY[i].toFixed(1));
+    }
+    if (yearRef.current) yearRef.current.textContent = String(series.years[i]);
+    if (rawReadoutRef.current) rawReadoutRef.current.textContent = String(Math.round(series.raw[i]));
+    if (harReadoutRef.current) harReadoutRef.current.textContent = String(Math.round(series.har[i]));
+  }, [geom, series]);
+
+  // When the series or the visible lines change, re-apply the current hover position.
+  useEffect(() => {
+    updateHover(hoverIndexRef.current ?? (geom ? geom.n - 1 : null));
+  }, [geom, updateHover]);
+
+  if (!series || !geom) return <div className="h-28 rounded-[4px] bg-black/[0.04]" aria-hidden />;
+  const { w, h, n, x2012, y100 } = geom;
+  const pick = (clientX: number) => {
+    const el = svgRef.current;
+    if (!el) return;
     const r = el.getBoundingClientRect();
-    setHover(Math.max(0, Math.min(n - 1, Math.round(((clientX - r.left) / r.width) * (n - 1)))));
+    updateHover(Math.max(0, Math.min(n - 1, Math.round(((clientX - r.left) / r.width) * (n - 1)))));
   };
   const onKey = (e: KeyboardEvent<SVGSVGElement>) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
-      setHover((cur) => Math.max(0, Math.min(n - 1, (cur ?? n - 1) + (e.key === 'ArrowLeft' ? -1 : 1))));
+      const cur = hoverIndexRef.current ?? n - 1;
+      updateHover(Math.max(0, Math.min(n - 1, cur + (e.key === 'ArrowLeft' ? -1 : 1))));
     }
   };
-  const i = hover ?? n - 1;
   const toggle = (k: 'raw' | 'har') => setShow((s) => (s[k] && !s[k === 'raw' ? 'har' : 'raw'] ? s : { ...s, [k]: !s[k] }));
+  const latest = n - 1;
   return (
     <figure ref={ref} className={cn('chart-draw', inView && 'is-visible')}>
-      {/* Readout for the year under the pointer (or the latest year). */}
+      {/* Readout for the year under the pointer (or the latest year). Mutated via refs. */}
       <div className="mb-2 flex items-baseline justify-between gap-3 font-mono text-[11px] tabular-nums text-neutral-800">
-        <span className="text-[13px] font-bold text-neutral-950">{series.years[i]}</span>
+        <span ref={yearRef} className="text-[13px] font-bold text-neutral-950">{series.years[latest]}</span>
         <span className="flex gap-3">
-          {show.raw && <span>raw <b className="text-neutral-950">{Math.round(series.raw[i])}</b></span>}
-          {show.har && <span className="text-accent-800">harm. <b>{Math.round(series.har[i])}</b></span>}
+          {show.raw && <span>raw <b ref={rawReadoutRef} className="text-neutral-950">{Math.round(series.raw[latest])}</b></span>}
+          {show.har && <span className="text-accent-800">harm. <b ref={harReadoutRef}>{Math.round(series.har[latest])}</b></span>}
         </span>
       </div>
       <svg
+        ref={svgRef}
         viewBox={`0 0 ${w} ${h}`}
         className="h-28 w-full cursor-crosshair touch-none overflow-visible outline-none focus-visible:ring-2 focus-visible:ring-accent-600/60"
         role="img"
         tabIndex={0}
         aria-label={`Indonesia 2001–2025, indexed to the 2001–2011 mean of 100: raw detection counts jump ${series.rawJump.toFixed(1)}× after VIIRS arrives in 2012; the harmonized series changes ${series.harJump.toFixed(1)}×. Use the arrow keys to step through years.`}
-        onPointerMove={(e) => pick(e.clientX, e.currentTarget)}
-        onPointerDown={(e) => pick(e.clientX, e.currentTarget)}
-        onPointerLeave={() => setHover(null)}
+        onPointerMove={(e) => pick(e.clientX)}
+        onPointerDown={(e) => pick(e.clientX)}
+        onPointerLeave={() => updateHover(null)}
         onKeyDown={onKey}
-        onBlur={() => setHover(null)}
+        onBlur={() => updateHover(null)}
       >
         <rect x={x2012} y={0} width={w - x2012} height={h} fill="rgba(158,67,36,0.06)" />
         <line x1={x2012} x2={x2012} y1={0} y2={h} stroke="rgba(23,23,23,0.35)" strokeDasharray="3 3" />
         <text x={x2012 + 4} y={10} fontSize="9" fill="rgba(23,23,23,0.7)" fontFamily="JetBrains Mono, monospace">VIIRS 2012</text>
-        <line x1={0} x2={w} y1={y(100)} y2={y(100)} stroke="rgba(23,23,23,0.15)" />
-        <path data-draw="1" pathLength={1} d={path(series.raw)} fill="none" stroke="#525252" strokeWidth="1.5" className={cn('transition-opacity duration-300', !show.raw && 'opacity-0')} />
-        <path data-draw="2" pathLength={1} d={path(series.har)} fill="none" stroke="#9e4324" strokeWidth="2.25" className={cn('transition-opacity duration-300', !show.har && 'opacity-0')} />
-        {hover !== null && (
-          <g pointerEvents="none">
-            <line x1={x(i)} x2={x(i)} y1={0} y2={h} stroke="rgba(23,23,23,0.45)" />
-            {show.raw && <circle cx={x(i)} cy={y(series.raw[i])} r={3.2} fill="#fff" stroke="#525252" strokeWidth={1.5} />}
-            {show.har && <circle cx={x(i)} cy={y(series.har[i])} r={3.6} fill="#9e4324" stroke="#fff" strokeWidth={1.2} />}
-          </g>
-        )}
+        <line x1={0} x2={w} y1={y100} y2={y100} stroke="rgba(23,23,23,0.15)" />
+        <path data-draw="1" pathLength={1} d={geom.rawPath} fill="none" stroke="#525252" strokeWidth="1.5" className={cn('transition-opacity duration-300', !show.raw && 'opacity-0')} />
+        <path data-draw="2" pathLength={1} d={geom.harPath} fill="none" stroke="#9e4324" strokeWidth="2.25" className={cn('transition-opacity duration-300', !show.har && 'opacity-0')} />
+        <g ref={crosshairRef} pointerEvents="none" style={{ display: 'none' }}>
+          <line ref={crossLineRef} x1={0} x2={0} y1={0} y2={h} stroke="rgba(23,23,23,0.45)" />
+          {show.raw && <circle ref={rawDotRef} cx={0} cy={0} r={3.2} fill="#fff" stroke="#525252" strokeWidth={1.5} />}
+          {show.har && <circle ref={harDotRef} cx={0} cy={0} r={3.6} fill="#9e4324" stroke="#fff" strokeWidth={1.2} />}
+        </g>
       </svg>
       <figcaption className="mt-2 flex flex-wrap gap-2 text-xs text-neutral-800">
         <button type="button" aria-pressed={show.raw} onClick={() => toggle('raw')} className={cn('flex items-center gap-1.5 rounded-[4px] border px-2 py-1 transition-colors', show.raw ? 'border-neutral-900/25 bg-white/60' : 'border-transparent opacity-55 hover:opacity-90')}>
@@ -180,11 +243,14 @@ function HarmonizationChart() {
       </figcaption>
     </figure>
   );
-}
+});
 
 /** National percentile for a score, interpolated between the published quantiles (index.json). */
-function percentileOf(score: number, q: Record<string, number>): number {
-  const pts: [number, number][] = [[0, 0], ...Object.entries(q).map(([p, v]) => [v, Number(p) * 100] as [number, number]).sort((a, b) => a[0] - b[0]), [100, 100]];
+function buildPercentilePoints(q: Record<string, number>): [number, number][] {
+  return [[0, 0], ...Object.entries(q).map(([p, v]) => [v, Number(p) * 100] as [number, number]).sort((a, b) => a[0] - b[0]), [100, 100]];
+}
+
+function percentileOf(score: number, pts: [number, number][]): number {
   for (let k = 1; k < pts.length; k++) {
     const [s0, p0] = pts[k - 1];
     const [s1, p1] = pts[k];
@@ -201,7 +267,7 @@ const FEATURES: { key: keyof ForensicIndex['weights']; label: string; note: stri
   { key: 'timing', label: 'Afternoon timing', note: 'Afternoon-pass share, ranked within the province', color: '#e69430' },
 ];
 
-function SignatureScale() {
+const SignatureScale = memo(function SignatureScale() {
   const [idx, setIdx] = useState<ForensicIndex | null>(null);
   const { ref, inView } = useInView<HTMLDivElement>(0.4, { repeat: true });
   const [score, setScore] = useState<number | null>(null);
@@ -209,12 +275,17 @@ function SignatureScale() {
   useEffect(() => {
     fetchForensicIndex().then(setIdx).catch(() => setIdx(null));
   }, []);
-  if (!idx) return <div className="h-28 rounded-[4px] bg-black/[0.04]" aria-hidden />;
+
+  // PERF: the sorted percentile table is built once per idx, and percentileOf is memoised
+  // on [s, points] instead of rebuilding + sorting the table on every drag tick.
+  const points = useMemo(() => (idx ? buildPercentilePoints(idx.scoreQuantiles) : null), [idx]);
+
+  if (!idx || !points) return <div className="h-28 rounded-[4px] bg-black/[0.04]" aria-hidden />;
   const q = idx.scoreQuantiles;
   const marks: [string, number][] = [['median', q['0.5']], ['p90', q['0.9']], ['p99', q['0.99']]];
   const w = idx.weights;
   const s = score ?? Math.round(q['0.9']);
-  const pct = percentileOf(s, q);
+  const pct = percentileOf(s, points);
   const f = feature === null ? null : FEATURES[feature];
   return (
     <div ref={ref} className={cn('slide-marks', inView && 'is-visible')}>
@@ -271,7 +342,7 @@ function SignatureScale() {
       <p className="mt-1.5 min-h-[1.25rem] font-mono text-[11px] text-neutral-700">{f ? f.note : 'A score for ranking field checks, not a probability.'}</p>
     </div>
   );
-}
+});
 
 /** [label, tag for simulated parts (CLAUDE.md: escrow, payments, SMS bot, P2P board)] */
 const BRANCHES: [string, string | null][] = [
@@ -281,7 +352,7 @@ const BRANCHES: [string, string | null][] = [
   ['Evidence dossier + P2P logistics', 'P2P demo'],
 ];
 
-function ImpactLoop() {
+const ImpactLoop = memo(function ImpactLoop() {
   const { ref, inView } = useInView<HTMLUListElement>(0.4, { repeat: true });
   // One branch is lit at a time and the light walks the loop every 3 s; hover takes over.
   const [active, setActive] = useState(0);
@@ -316,7 +387,7 @@ function ImpactLoop() {
       <li className="pt-1 text-xs leading-5 text-neutral-800">Payments, messaging and the P2P board are labelled simulations in the app.</li>
     </ul>
   );
-}
+});
 
 export function FeaturePreviews({ onOpen }: { onOpen: (path: string) => void }) {
   const cards = [

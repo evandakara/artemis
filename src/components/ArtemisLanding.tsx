@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, CloudSun, HeartHandshake, Newspaper, Satellite, ShieldCheck } from 'lucide-react';
 
 import { FeaturePreviews, SectionRule, TelemetryStrip, TuningPanel } from '@/components/LandingExtras';
@@ -38,6 +38,11 @@ interface ArtemisLandingProps {
   news?: ReactNode;
 }
 
+// PERF: precompute the verified campaign aggregates once at module scope. Previously
+// `solutionFacts` ran `FIRE_CAMPAIGNS.filter(...)` and built a new Set on every render.
+const VERIFIED_CAMPAIGNS = FIRE_CAMPAIGNS.filter((c) => c.verified);
+const VERIFIED_COUNTRY_COUNT = new Set(VERIFIED_CAMPAIGNS.map((c) => c.country)).size;
+
 const solutionCards = [
   { icon: Satellite, title: 'Signals arrive fragmented', description: 'Artemis combines MODIS and VIIRS observations into one comparable 26-year record of fire activity.' },
   { icon: CloudSun, title: 'Hotspots lack context', description: 'Select a hotspot to see its 20-year history, current wind, and where its smoke will drift.' },
@@ -48,14 +53,14 @@ const solutionCards = [
 /**
  * Three facts that back each problem card. Numbers come from the processed archive
  * (meta.json) and the hand-checked campaign list; nothing is estimated here.
+ * PERF: now wrapped in useMemo at the call site; the function itself is unchanged
+ * except for using the precomputed campaign aggregates.
  */
 function solutionFacts(index: number, meta: HistoryMeta | null): { value: string; label: string }[] {
   const years = meta ? `${meta.range.years[0]}–${meta.range.years[1]}` : '2000–2026';
   const span = meta ? meta.range.years[1] - meta.range.years[0] : 26;
   const detections = meta ? `${(meta.totals.detections / 1e6).toFixed(2)}M` : '…';
   const sensors = meta ? Object.keys(meta.sensors).length : null;
-  const verified = FIRE_CAMPAIGNS.filter((c) => c.verified);
-  const countries = new Set(verified.map((c) => c.country)).size;
   switch (index) {
     case 0:
       return [
@@ -77,20 +82,29 @@ function solutionFacts(index: number, meta: HistoryMeta | null): { value: string
       ];
     default:
       return [
-        { value: String(verified.length), label: 'Fire groups verified by Artemis, each with a source' },
-        { value: String(countries), label: 'Countries where a verified group is listed' },
+        { value: String(VERIFIED_CAMPAIGNS.length), label: 'Fire groups verified by Artemis, each with a source' },
+        { value: String(VERIFIED_COUNTRY_COUNT), label: 'Countries where a verified group is listed' },
         { value: '4', label: 'Actions per hotspot: fund, verify, warn, report' },
       ];
   }
 }
 
-/** Counts the number in a fact up from zero when it appears ("3.12M", "~5 km²"); other values show as they are. */
-function CountUp({ value }: { value: string }) {
-  const m = /^([^\d]*)(\d[\d,]*(?:\.\d+)?)([^\d]*)$/.exec(value);
-  const [shown, setShown] = useState(value);
+/**
+ * PERF: CountUp now writes directly to the DOM node's textContent inside the rAF loop
+ * instead of calling setState ~54 times per animation. This removes the per-frame
+ * React re-render that was the dominant cost while the counters were visible.
+ *
+ * It also owns its own replay: `replayKey` changes force a fresh animation without
+ * remounting the component (the previous approach remounted the whole <dl>).
+ */
+const CountUp = memo(function CountUp({ value, replayKey }: { value: string; replayKey: number }) {
+  const ref = useRef<HTMLSpanElement>(null);
   useEffect(() => {
-    if (!m || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setShown(value);
+    const node = ref.current;
+    if (!node) return;
+    const m = /^([^\d]*)(\d[\d,]*(?:\.\d+)?)([^\d]*)$/.exec(value);
+    if (!m || (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+      node.textContent = value;
       return;
     }
     const [, pre, num, post] = m;
@@ -102,15 +116,15 @@ function CountUp({ value }: { value: string }) {
       const t = Math.min(1, (now - start) / 900);
       const eased = 1 - Math.pow(1 - t, 3);
       const v = target * eased;
-      setShown(`${pre}${decimals ? v.toFixed(decimals) : Math.round(v).toLocaleString('en-US')}${post}`);
+      node.textContent = `${pre}${decimals ? v.toFixed(decimals) : Math.round(v).toLocaleString('en-US')}${post}`;
       if (t < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-  return <>{shown}</>;
-}
+  }, [value, replayKey]);
+  // Initial text is set here so the first paint has the final value, not an empty span.
+  return <span ref={ref}>{value}</span>;
+});
 
 const primaryBtn =
   'inline-flex items-center justify-center gap-2 rounded-[6px] bg-accent-500 px-5 py-3 font-mono text-xs font-bold uppercase tracking-[0.1em] text-karhutla-ink shadow-[0_10px_30px_-10px_rgba(158,67,36,0.6)] transition-colors hover:bg-accent-400';
@@ -121,7 +135,12 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
   const [activeSolution, setActiveSolution] = useState(0);
   const [liveCount, setLiveCount] = useState<number | null>(null);
   const [earth, setEarth] = useState<EarthTuning>(DEFAULT_EARTH);
-  const tuning = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('tune');
+  // PERF: URLSearchParams was constructed on every render (was on the hot path because
+  // setLiveCount re-renders the page at frame rate). Read once at mount.
+  const tuning = useMemo(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('tune'),
+    [],
+  );
   const onCount = useCallback((n: number) => setLiveCount(n), []);
   const selected = solutionCards[activeSolution];
   const rootRef = useRef<HTMLDivElement>(null);
@@ -131,6 +150,13 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
   useEffect(() => {
     fetchHistoryMeta().then(setMeta).catch(() => setMeta(null));
   }, []);
+
+  // PERF: memoise the fact array so it is not re-allocated on every render. Previously
+  // solutionFacts() ran inline in JSX on every setLiveCount tick.
+  const factList = useMemo(() => solutionFacts(activeSolution, meta), [activeSolution, meta]);
+  // PERF: replay key bumps only when the panel re-enters view, not on every render.
+  // (The previous `<dl key={...-${facts.inView}}>` remounted the whole list.)
+  const replayKey = facts.inView ? 1 : 0;
 
   // Scroll choreography (GSAP + ScrollTrigger + SplitText) loads as its own chunk once
   // fonts are ready, so line splits match the final type. Content is fully visible
@@ -269,11 +295,13 @@ export function ArtemisLanding({ onEnterConsole, onOpenAbout, onOpen, news }: Ar
                     <h3 key={selected.title} className="tab-panel-in mt-3 font-display text-lg font-bold leading-snug text-white sm:text-xl">{selected.title}</h3>
                     <p key={`${selected.title}-d`} className="tab-panel-in mt-3 max-w-xl text-sm leading-7 text-white/80">{selected.description}</p>
                   </div>
-                  <dl ref={facts.ref} key={`${selected.title}-f-${facts.inView}`} className="tab-panel-in grid gap-2 sm:grid-cols-3">
-                    {solutionFacts(activeSolution, meta).map((f) => (
+                  {/* PERF: the <dl> no longer remounts on every inView flip. The replay is
+                      driven by replayKey on each CountUp instead. */}
+                  <dl ref={facts.ref} className="tab-panel-in grid gap-2 sm:grid-cols-3">
+                    {factList.map((f) => (
                       <div key={f.label} className="rounded-[4px] border border-white/10 bg-karhutla-smoke/55 p-3.5 backdrop-blur-sm">
                         <dt className="sr-only">{f.label}</dt>
-                        <dd className="font-display text-lg font-bold tabular-nums text-accent-200 sm:text-xl"><CountUp value={f.value} /></dd>
+                        <dd className="font-display text-lg font-bold tabular-nums text-accent-200 sm:text-xl"><CountUp value={f.value} replayKey={replayKey} /></dd>
                         <dd className="mt-1.5 text-xs leading-5 text-white/75">{f.label}</dd>
                       </div>
                     ))}

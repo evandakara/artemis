@@ -323,10 +323,13 @@ html.lenis, html.lenis body { height: auto; }
 .ticker:focus-within .ticker-track { animation-play-state: paused; }
 @keyframes ticker { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
-/* Scroll-in chart animations (toggled by useInView). */
-.chart-draw path[data-draw] { stroke-dasharray: 1; stroke-dashoffset: 1; transition: stroke-dashoffset 1.6s cubic-bezier(0.3, 0.6, 0.2, 1); }
-.chart-draw.is-visible path[data-draw] { stroke-dashoffset: 0; }
-.chart-draw path[data-draw='2'] { transition-delay: 0.25s; }
+/* Scroll-in chart animations (toggled by useInView).
+   PERF: reveal with a composited clip-path instead of animating stroke-dashoffset,
+   which repaints the whole path every frame on the main thread. */
+.chart-draw { clip-path: inset(0 100% 0 0); transition: clip-path 1.2s cubic-bezier(0.3, 0.6, 0.2, 1); }
+.chart-draw.is-visible { clip-path: inset(0 0 0 0); }
+.chart-draw path[data-draw='2'] { transition-delay: 0.15s; }
+
 .grow-bars [data-bar] { transform: scaleY(0); transform-origin: bottom; transition: transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1); transition-delay: calc(var(--i, 0) * 22ms); }
 .grow-bars.is-visible [data-bar] { transform: scaleY(1); }
 .slide-marks [data-mark] { opacity: 0; transform: translate(-50%, -6px); transition: opacity 0.5s, transform 0.6s cubic-bezier(0.2, 0.7, 0.2, 1); transition-delay: calc(var(--i, 0) * 140ms + 0.2s); }
