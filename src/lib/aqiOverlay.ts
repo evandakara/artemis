@@ -90,16 +90,77 @@ export function renderAqiCanvas(grid: AqiGrid, width = 360): HTMLCanvasElement {
   return canvas;
 }
 
-async function fetchGrid(bounds: L.LatLngBounds, signal: AbortSignal): Promise<AqiGrid> {
+interface Box {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}
+
+/**
+ * Snap the view outward to a coarse lattice, the same way /api/airgrid does, so nearby views
+ * ask for the same URL: it then hits the browser cache below and the Vercel CDN (s-maxage 30 min)
+ * instead of waiting on Open-Meteo every time.
+ */
+function snapBox(bounds: L.LatLngBounds): Box {
+  const south = Math.max(-90, bounds.getSouth());
+  const west = Math.max(-180, bounds.getWest());
+  const north = Math.min(90, bounds.getNorth());
+  const east = Math.min(180, bounds.getEast());
+  const span = Math.max(north - south, east - west);
+  const step = [0.5, 1, 2, 5, 10, 20, 45].find((v) => v >= span / 3) ?? 45;
+  return {
+    south: Math.max(-90, Math.floor(south / step) * step),
+    west: Math.max(-180, Math.floor(west / step) * step),
+    north: Math.min(90, Math.ceil(north / step) * step),
+    east: Math.min(180, Math.ceil(east / step) * step),
+  };
+}
+
+const boxKey = (b: Box) => `${b.south},${b.west},${b.north},${b.east}`;
+
+const CACHE_TTL_MS = 30 * 60 * 1000;
+interface Rendered {
+  grid: AqiGrid;
+  url: string;
+  bounds: L.LatLngBounds;
+  at: number;
+}
+/** Rendered grids by snapped box, shared across map instances and toggles. */
+const rendered = new Map<string, Rendered>();
+const inflight = new Map<string, Promise<Rendered>>();
+
+function loadGrid(box: Box): Promise<Rendered> {
+  const key = boxKey(box);
+  const hit = rendered.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return Promise.resolve(hit);
+  const pending = inflight.get(key);
+  if (pending) return pending;
   const params = new URLSearchParams({
-    south: Math.max(-90, bounds.getSouth()).toFixed(2),
-    west: Math.max(-180, bounds.getWest()).toFixed(2),
-    north: Math.min(90, bounds.getNorth()).toFixed(2),
-    east: Math.min(180, bounds.getEast()).toFixed(2),
+    south: String(box.south),
+    west: String(box.west),
+    north: String(box.north),
+    east: String(box.east),
   });
-  const response = await fetch(`/api/airgrid?${params.toString()}`, { signal });
-  if (!response.ok) throw new Error((await response.text()).slice(0, 160) || `Air quality grid failed (${response.status}).`);
-  return (await response.json()) as AqiGrid;
+  // Not tied to one view's AbortSignal: a request that finishes after the user pans away
+  // still fills the cache for when they pan back.
+  const request = fetch(`/api/airgrid?${params.toString()}`)
+    .then(async (response) => {
+      if (!response.ok) throw new Error((await response.text()).slice(0, 160) || `Air quality grid failed (${response.status}).`);
+      const grid = (await response.json()) as AqiGrid;
+      const entry: Rendered = {
+        grid,
+        url: renderAqiCanvas(grid).toDataURL(),
+        bounds: L.latLngBounds([Math.max(-85, grid.south), grid.west], [Math.min(85, grid.north), grid.east]),
+        at: Date.now(),
+      };
+      if (rendered.size > 50) rendered.clear();
+      rendered.set(key, entry);
+      return entry;
+    })
+    .finally(() => inflight.delete(key));
+  inflight.set(key, request);
+  return request;
 }
 
 /** Adds the AQI heatmap to the map and keeps it in step with the view. Returns a cleanup function. */
@@ -110,38 +171,50 @@ export function attachAqiOverlay(map: L.Map, onStatus: (state: AqiState) => void
   pane.style.pointerEvents = 'none';
 
   let overlay: L.ImageOverlay | null = null;
-  let controller: AbortController | null = null;
+  let shownKey: string | null = null;
+  let wantedKey: string | null = null;
   let timer: number | undefined;
+  let active = true;
+
+  const show = (key: string, entry: Rendered) => {
+    if (key !== shownKey) {
+      const next = L.imageOverlay(entry.url, entry.bounds, { pane: paneName, interactive: false, opacity: 1, className: 'aqi-overlay' }).addTo(map);
+      overlay?.remove();
+      overlay = next;
+      shownKey = key;
+    }
+    onStatus({ status: 'ready', grid: entry.grid });
+  };
 
   const load = () => {
-    controller?.abort();
-    controller = new AbortController();
-    const { signal } = controller;
-    onStatus({ status: 'loading' });
-    fetchGrid(map.getBounds(), signal)
-      .then((grid) => {
-        if (signal.aborted) return;
-        const url = renderAqiCanvas(grid).toDataURL();
-        const bounds = L.latLngBounds([Math.max(-85, grid.south), grid.west], [Math.min(85, grid.north), grid.east]);
-        const next = L.imageOverlay(url, bounds, { pane: paneName, interactive: false, opacity: 1, className: 'aqi-overlay' }).addTo(map);
-        overlay?.remove();
-        overlay = next;
-        onStatus({ status: 'ready', grid });
+    const box = snapBox(map.getBounds());
+    const key = boxKey(box);
+    if (key === shownKey) return; // small pan inside the grid already on screen
+    wantedKey = key;
+    const hit = rendered.get(key);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+      show(key, hit);
+      return;
+    }
+    onStatus({ status: 'loading' }); // the previous heatmap stays visible meanwhile
+    loadGrid(box)
+      .then((entry) => {
+        if (active && wantedKey === key) show(key, entry);
       })
       .catch((e: unknown) => {
-        if (!signal.aborted) onStatus({ status: 'error', error: e instanceof Error ? e.message : 'Air quality unavailable.' });
+        if (active && wantedKey === key) onStatus({ status: 'error', error: e instanceof Error ? e.message : 'Air quality unavailable.' });
       });
   };
   const onMove = () => {
     window.clearTimeout(timer);
-    timer = window.setTimeout(load, 1200);
+    timer = window.setTimeout(load, 350);
   };
 
   load();
   map.on('moveend', onMove);
   return () => {
+    active = false;
     window.clearTimeout(timer);
-    controller?.abort();
     map.off('moveend', onMove);
     overlay?.remove();
   };

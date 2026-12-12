@@ -5,6 +5,7 @@ import { text, type ProxyResult } from './shared.js';
 const AIRGRID_TTL_MS = 30 * 60 * 1000;
 // Open-Meteo bills one call per location (free tier: 600 per minute), so keep the grid small.
 const AIRGRID_N = 8;
+const STEPS = [0.5, 1, 2, 5, 10, 20, 45];
 const airGridCache = new Map<string, { at: number; body: string }>();
 
 /**
@@ -19,10 +20,16 @@ export async function handleAirGrid(params: URLSearchParams): Promise<ProxyResul
     return text(400, 'south, west, north and east must form a valid bounding box.');
   }
   const span = Math.max(north - south, east - west);
-  const step = [0.5, 1, 2, 5, 10, 20, 45].find((v) => v >= span / 3) ?? 45;
+  const step = STEPS.find((v) => v >= span / 3) ?? 45;
   const snapDown = (v: number) => Math.floor(v / step) * step;
   const snapUp = (v: number) => Math.ceil(v / step) * step;
-  const box = { south: Math.max(-90, snapDown(south)), west: Math.max(-180, snapDown(west)), north: Math.min(90, snapUp(north)), east: Math.min(180, snapUp(east)) };
+  // The map client already snaps its view (src/lib/aqiOverlay.ts). Keep such a box as is, so
+  // snapping twice does not widen it and every client asks for the same CDN-cacheable URL.
+  // The upstream cost is the same 8×8 points whatever the box, so trusting it is safe.
+  const aligned = STEPS.some((v) => span <= 5 * v && [south, west, north, east].every((b) => Math.abs(b / v - Math.round(b / v)) < 1e-9));
+  const box = aligned
+    ? { south, west, north, east }
+    : { south: Math.max(-90, snapDown(south)), west: Math.max(-180, snapDown(west)), north: Math.min(90, snapUp(north)), east: Math.min(180, snapUp(east)) };
   const key = `${box.south},${box.west},${box.north},${box.east}`;
   const hit = airGridCache.get(key);
   if (hit && Date.now() - hit.at < AIRGRID_TTL_MS) {
