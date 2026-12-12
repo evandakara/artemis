@@ -326,8 +326,11 @@ html.lenis, html.lenis body { height: auto; }
 /* Scroll-in chart animations (toggled by useInView).
    PERF: reveal with a composited clip-path instead of animating stroke-dashoffset,
    which repaints the whole path every frame on the main thread. */
-.chart-draw { clip-path: inset(0 100% 0 0); transition: clip-path 1.2s cubic-bezier(0.3, 0.6, 0.2, 1); }
-.chart-draw.is-visible { clip-path: inset(0 0 0 0); }
+/* The clip sits on the chart's svg, not on .chart-draw itself: useInView observes .chart-draw,
+   and IntersectionObserver counts a fully clipped element as 0 % visible, so a clip on the
+   observed element would keep the chart hidden forever. */
+.chart-draw svg { clip-path: inset(0 100% 0 0); transition: clip-path 1.2s cubic-bezier(0.3, 0.6, 0.2, 1); }
+.chart-draw.is-visible svg { clip-path: inset(0 0 0 0); }
 .chart-draw path[data-draw='2'] { transition-delay: 0.15s; }
 
 .grow-bars [data-bar] { transform: scaleY(0); transform-origin: bottom; transition: transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1); transition-delay: calc(var(--i, 0) * 22ms); }
@@ -503,5 +506,6 @@ html.lenis, html.lenis body { height: auto; }
   .hero-star { opacity: calc(var(--star-peak, 0.5) * 0.6); }
   .ticker-track, .page-stage, .page-stage.is-exiting, .smoke-veil, .tab-panel-in, .display-sweep, .display-sweep-ember, .hub-cta, .hex-field, .smoke-plume, .footer-smoke, .loop-progress, .cta-glow, .hero-star { animation: none !important; }
   .smoke-veil { display: none; }
+  .chart-draw svg { clip-path: none !important; transition: none !important; }
   .chart-draw path[data-draw], .grow-bars [data-bar], .slide-marks [data-mark], .slide-marks [data-fill] { transition: none !important; stroke-dashoffset: 0 !important; transform: none !important; opacity: 1 !important; }
 }
