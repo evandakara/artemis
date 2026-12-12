@@ -2,7 +2,11 @@ import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { fileURLToPath, URL } from 'node:url';
 import { setDefaultResultOrder } from 'node:dns';
-import { handleFirms, handleNews, handleTle, handleWeather, type ProxyResult } from './server/handlers.js';
+import { handleFirms } from './server/handlers/firms.js';
+import { handleNews } from './server/handlers/news.js';
+import { handleTle } from './server/handlers/tle.js';
+import { handleWeather } from './server/handlers/weather.js';
+import type { ProxyResult } from './server/handlers/shared.js';
 
 setDefaultResultOrder('ipv4first');
 
