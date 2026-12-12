@@ -584,7 +584,7 @@ export function FireMap({
 
   return (
     <div className="relative isolate h-[430px] w-full overflow-hidden rounded-[4px] border border-white/[0.08] bg-[#111111] shadow-[0_14px_45px_rgba(0,0,0,0.2)] sm:h-[540px]">
-      <div ref={mapRef} className="absolute inset-0 z-0" />
+      <div ref={mapRef} className="!absolute inset-0 z-0 h-full w-full" />
       {children}
 
       {selectedCoordinates && (
