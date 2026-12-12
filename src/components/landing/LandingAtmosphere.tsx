@@ -76,7 +76,7 @@ export function LandingAtmosphere() {
     };
 
     const resize = () => {
-      const dpr = Math.min(1.75, window.devicePixelRatio || 1);
+      const dpr = Math.min(1.25, window.devicePixelRatio || 1);
       vw = window.innerWidth;
       vh = window.innerHeight;
       canvas.width = Math.round(vw * dpr);

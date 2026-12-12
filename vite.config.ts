@@ -2,7 +2,11 @@ import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { fileURLToPath, URL } from 'node:url';
 import { setDefaultResultOrder } from 'node:dns';
+import { handleAir } from './server/handlers/air.js';
+import { handleAirGrid } from './server/handlers/airgrid.js';
+import { handleFacilities } from './server/handlers/facilities.js';
 import { handleFirms } from './server/handlers/firms.js';
+import { handleGlobe } from './server/handlers/globe.js';
 import { handleNews } from './server/handlers/news.js';
 import { handleTle } from './server/handlers/tle.js';
 import { handleWeather } from './server/handlers/weather.js';
@@ -20,6 +24,10 @@ function apiDevServer(env: Record<string, string>): Plugin {
     '/api/weather': handleWeather,
     '/api/tle': (params) => handleTle(params),
     '/api/news': handleNews,
+    '/api/facilities': (params) => handleFacilities(params),
+    '/api/air': handleAir,
+    '/api/airgrid': (params) => handleAirGrid(params),
+    '/api/globe': (_params, env) => handleGlobe(env),
   };
 
   const middleware: Connect.NextHandleFunction = async (req, res, next) => {

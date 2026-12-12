@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 
-import { fetchLiveFirmsData } from '@/data/firmsApi';
+import { fetchGlobeSummary } from '@/data/firmsApi';
 import { DEFAULT_EARTH, type EarthTuning } from './earthTuning';
 
 const R = 3; // sphere radius (world units)
@@ -392,14 +392,14 @@ export default function EarthHero({ tuning = DEFAULT_EARTH, onCount }: { tuning?
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
       .then((d: { latlng: number[] }) => !cancelled && setLand(d.latlng))
       .catch(() => undefined);
-    fetchLiveFirmsData()
+    fetchGlobeSummary()
       .then((d) => {
         if (cancelled) return;
-        const all = [...d.viirsHotspots, ...d.modisHotspots].map((h) => ({ lat: h.lat, lng: h.lng, frp: h.frp }));
-        setFires(all);
-        onCount?.(all.length);
+        setFires(d.points.map(([lat, lng, frp]) => ({ lat, lng, frp })));
+        onCount?.(d.total);
       })
       .catch(() => !cancelled && setFires([]));
+
     return () => {
       cancelled = true;
     };
@@ -425,7 +425,7 @@ export default function EarthHero({ tuning = DEFAULT_EARTH, onCount }: { tuning?
     <div ref={wrapRef} className="h-full w-full">
       <Canvas
         frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
+        dpr={Math.min(1.5, window.devicePixelRatio || 1)}
         camera={{ position: [0, 0, 5], fov: 35 }}
         gl={{ antialias: true, alpha: true, powerPreference: 'high-performance' }}
         eventSource={document.body}

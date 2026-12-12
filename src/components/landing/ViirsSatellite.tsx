@@ -378,7 +378,7 @@ export function SatelliteShowcase({ className }: { className?: string }) {
     <div ref={wrapRef} className={className}>
       <Canvas
         frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
+        dpr={Math.min(1.5, window.devicePixelRatio || 1)}
         camera={{ position: [0, 0, CAM_Z], fov: FOV }}
         gl={{ antialias: true, alpha: true }}
         eventSource={document.body}
@@ -403,7 +403,7 @@ export default function ViirsSatellite() {
     <div ref={wrapRef} className="h-full w-full">
       <Canvas
         frameloop={visible ? 'always' : 'never'}
-        dpr={Math.min(2, window.devicePixelRatio || 1)}
+        dpr={Math.min(1.5, window.devicePixelRatio || 1)}
         camera={{ position: [0, 0, CAM_Z], fov: FOV, manual: true }}
         gl={{ antialias: true, alpha: true }}
         eventSource={document.body}

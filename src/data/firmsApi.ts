@@ -325,3 +325,29 @@ async function fetchLiveFirmsDataUncached(date: string): Promise<LiveFireData> {
     fetchedAt: new Date().toISOString(),
   };
 }
+
+/** Compact worldwide 24 h summary for the landing page (see handleGlobe in server/handlers.ts). */
+export interface GlobeSummary {
+  date: string;
+  windowStart: string;
+  windowEnd: string;
+  total: number;
+  counts: Record<string, number>;
+  /** Strongest detection per ~0.3° cell: [lat, lng, frp]. */
+  points: [number, number, number][];
+}
+
+let globePromise: Promise<GlobeSummary> | null = null;
+
+export function fetchGlobeSummary(): Promise<GlobeSummary> {
+  globePromise ??= fetch('/api/globe')
+    .then(async (response) => {
+      if (!response.ok) throw new Error((await response.text()).split(/\r?\n/)[0] || `Live fire summary failed (${response.status}).`);
+      return (await response.json()) as GlobeSummary;
+    })
+    .catch((error: unknown) => {
+      globePromise = null;
+      throw error;
+    });
+  return globePromise;
+}

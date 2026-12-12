@@ -6,7 +6,7 @@ import { ArrowRight, Fingerprint, GitMerge, HandHeart, SlidersHorizontal } from 
 
 import { LiquidGlass } from '@/components/LiquidGlass';
 import { DEFAULT_GLASS, setGlassParams } from '@/lib/glassParams';
-import { fetchLiveFirmsData, type LiveFireData } from '@/data/firmsApi';
+import { fetchGlobeSummary, type GlobeSummary } from '@/data/firmsApi';
 import { fetchForensicIndex, fetchHistoryMeta, fetchRegionCalendar, type ForensicIndex, type HistoryMeta, type MonthRecord } from '@/data/historyApi';
 import { useInView } from '@/lib/useInView';
 import { cn } from '@/lib/utils';
@@ -46,21 +46,16 @@ export function SectionRule({ index, label, tone = 'dark' }: { index: string; la
 /** A news-ticker band that scrolls the live satellite telemetry; hover or focus pauses it. */
 export function TelemetryStrip() {
   const [meta, setMeta] = useState<HistoryMeta | null>(null);
-  const [live, setLive] = useState<{ status: 'loading' | 'ready' | 'error'; data?: LiveFireData }>({ status: 'loading' });
+  const [live, setLive] = useState<{ status: 'loading' | 'ready' | 'error'; data?: GlobeSummary }>({ status: 'loading' });
 
   useEffect(() => {
     fetchHistoryMeta().then(setMeta).catch(() => setMeta(null));
-    fetchLiveFirmsData()
+    fetchGlobeSummary()
       .then((data) => setLive({ status: 'ready', data }))
       .catch(() => setLive({ status: 'error' }));
   }, []);
 
-  const counts = useMemo(() => {
-    const all = live.data ? [...live.data.modisHotspots, ...live.data.viirsHotspots] : [];
-    const c: Record<string, number> = { Terra: 0, Aqua: 0, 'NOAA-20': 0, 'NOAA-21': 0 };
-    for (const h of all) if (h.satellite && h.satellite in c) c[h.satellite]++;
-    return c;
-  }, [live.data]);
+  const counts = useMemo<Record<string, number>>(() => live.data?.counts ?? { Terra: 0, Aqua: 0, 'NOAA-20': 0, 'NOAA-21': 0 }, [live.data]);
 
   const items: { label: string; value: string; tone: Tone }[] = [
     ...(['Terra', 'Aqua', 'NOAA-20', 'NOAA-21'] as const).map((name) => ({

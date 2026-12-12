@@ -3,9 +3,10 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Copy, Droplets, GraduationCap, Map as MapIcon, Navigation, RotateCw, Send, Stethoscope, Thermometer, Wind, X } from 'lucide-react';
 
+import { AirQualityBlock } from '@/components/AirQualityBlock';
 import { addCartoBasemap } from '@/lib/basemap';
 import { fetchCurrentWeather, type CurrentWeather } from '@/data/weatherApi';
-import { fetchFacilitiesInPolygon, FACILITY_LIMIT, type Facility } from '@/data/facilitiesApi';
+import { fetchFacilitiesInCone, FACILITY_LIMIT, FACILITY_REACH_KM, type Facility } from '@/data/facilitiesApi';
 import { haversineKm } from '@/lib/aoi';
 import { BAND_COLORS, bandFor, bearingBetween, buildHazeCone, CONE_HALF_ANGLE_DEG, destination, type HazeConeGeometry } from '@/lib/hazeCone';
 import { cn } from '@/lib/utils';
@@ -98,6 +99,8 @@ function Metric({ icon, label, value, children }: { icon: React.ReactNode; label
 }
 
 function ConditionsPanel({
+  lat,
+  lng,
   weather,
   loading,
   error,
@@ -105,6 +108,8 @@ function ConditionsPanel({
   cone,
   onShowCone,
 }: {
+  lat: number;
+  lng: number;
   weather: CurrentWeather | null;
   loading: boolean;
   error: string | null;
@@ -170,6 +175,7 @@ function ConditionsPanel({
             </Metric>
           </div>
           {weather.condition && <p className="mt-2 text-[11px] capitalize text-white/50">{weather.condition}</p>}
+          <AirQualityBlock lat={lat} lng={lng} />
         </>
       )}
 
@@ -213,6 +219,7 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
   const [preview, setPreview] = useState<Located[] | null>(null);
   const [copied, setCopied] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const [facilityTry, setFacilityTry] = useState(0);
 
   const loadWeather = useCallback(() => {
     let cancelled = false;
@@ -236,14 +243,14 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
     setFacilities({ status: 'loading', items: [] });
     setSlow(false);
     const timer = window.setTimeout(() => !cancelled && setSlow(true), SLOW_MS);
-    fetchFacilitiesInPolygon(cone.outline)
+    fetchFacilitiesInCone(cone)
       .then((items) => !cancelled && setFacilities({ status: 'ready', items }))
       .catch((e: unknown) => !cancelled && setFacilities({ status: 'error', items: [], error: e instanceof Error ? e.message : 'Facility lookup failed.' }));
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [cone]);
+  }, [cone, facilityTry]);
 
   // Real OSM results always win; sample points only fill in while OSM is slow or down.
   const demo = !!cone && (facilities.status === 'error' || (facilities.status === 'loading' && slow));
@@ -254,11 +261,12 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
     return items
       .flatMap((f) => {
         const distKm = haversineKm(lat, lng, f.lat, f.lng);
+        if (!demo && distKm > FACILITY_REACH_KM) return [];
         const band = bandFor(cone, distKm, bearingBetween([lat, lng], [f.lat, f.lng]));
         return band ? [{ ...f, distKm, hours: band.hours }] : [];
       })
       .sort((a, b) => a.distKm - b.distKm);
-  }, [items, cone, lat, lng]);
+  }, [items, cone, lat, lng, demo]);
 
   useEffect(() => setPreview(null), [demo]);
 
@@ -268,7 +276,7 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
 
   return (
     <div className="grid items-start gap-4 lg:grid-cols-[17rem_minmax(0,1fr)]">
-      <ConditionsPanel weather={weather} loading={weatherLoading} error={weatherError} onRetry={loadWeather} cone={cone} onShowCone={onShowCone} />
+      <ConditionsPanel lat={lat} lng={lng} weather={weather} loading={weatherLoading} error={weatherError} onRetry={loadWeather} cone={cone} onShowCone={onShowCone} />
 
       <div className="space-y-4">
         {cone && <ConeMap cone={cone} facilities={located} />}
@@ -282,7 +290,7 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
                 info={`OpenStreetMap is ${facilities.status === 'error' ? 'not answering' : 'slow to answer'}, so these are made-up sample points placed inside the cone to let you try the alert. They are not real facilities${facilities.status === 'loading' ? ' and will be replaced as soon as OpenStreetMap responds' : ''}.`}
               />
             ) : (
-              <LiveTag info={`Schools, clinics and hospitals mapped in OpenStreetMap. Coverage in rural areas is incomplete.${facilities.items.length >= FACILITY_LIMIT ? ` Only the first ${FACILITY_LIMIT} results are used.` : ''}`}>
+              <LiveTag info={`Schools, clinics and hospitals mapped in OpenStreetMap. Coverage in rural areas is incomplete. Lookup covers the first ${FACILITY_REACH_KM} km downwind.${facilities.items.length >= FACILITY_LIMIT ? ` Only the first ${FACILITY_LIMIT} results are used.` : ''}`}>
                 OpenStreetMap
               </LiveTag>
             )
@@ -294,7 +302,15 @@ export function HazeShieldTab({ ctx, onShowCone }: { ctx: HubContext; onShowCone
               <span className="h-1.5 w-1.5 animate-ping rounded-full bg-accent-400" /> Looking up schools and clinics in the cone…
             </p>
           )}
-          {facilities.status === 'ready' && located.length === 0 && <Hint>No mapped schools or health facilities in the 24-hour cone.</Hint>}
+          {facilities.status === 'error' && (
+            <p className="mb-3 flex flex-wrap items-center gap-2 text-[12px] text-[#fca5a5]">
+              {facilities.error}
+              <button type="button" onClick={() => setFacilityTry((n) => n + 1)} className={btnGhost}>
+                <RotateCw className="h-3.5 w-3.5" /> Retry
+              </button>
+            </p>
+          )}
+          {facilities.status === 'ready' && located.length === 0 && <Hint>No mapped schools or health facilities in the first {FACILITY_REACH_KM} km of the cone.</Hint>}
           {located.length > 0 && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">

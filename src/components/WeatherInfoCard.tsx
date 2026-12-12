@@ -1,5 +1,6 @@
 import { AlertTriangle, Cloud, Droplets, LoaderCircle, RefreshCw, Wind, X } from 'lucide-react';
 import type { CurrentWeather } from '@/data/weatherApi';
+import { AirQualityBlock } from '@/components/AirQualityBlock';
 
 interface WeatherInfoCardProps {
   coordinates: { lat: number; lng: number };
@@ -90,6 +91,7 @@ export function WeatherInfoCard({
               High Fire Spread Risk
             </div>
           )}
+          <AirQualityBlock lat={coordinates.lat} lng={coordinates.lng} />
           <p className="mt-3 font-mono text-[9px] text-white/55">
             OpenWeatherMap · updated {new Date(weather.observedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
           </p>

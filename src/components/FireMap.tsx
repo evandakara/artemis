@@ -12,6 +12,8 @@ import { reverseGeocode } from '@/data/locationApi';
 import { aoiContains, type Aoi, type LatLng } from '@/lib/aoi';
 import { useFilters, type DrawMode } from '@/state/filters';
 import { FRP_TICKS, frpColor, frpGradient, frpT } from '@/lib/frpStyle';
+import { AQI_CATEGORIES } from '@/data/airApi';
+import { attachAqiOverlay, type AqiState } from '@/lib/aqiOverlay';
 
 interface FireMapProps {
   region: Region;
@@ -81,6 +83,8 @@ export function FireMap({
   const [showViirs, setShowViirs] = useState(false);
   const [showHarmonized, setShowHarmonized] = useState(true);
   const [showLayerInfo, setShowLayerInfo] = useState(false);
+  const [showAqi, setShowAqi] = useState(false);
+  const [aqi, setAqi] = useState<AqiState>({ status: 'loading' });
   const { ramp } = useFilters();
   const [selectedCoordinates, setSelectedCoordinates] = useState<{ lat: number; lng: number } | null>(null);
   const [weather, setWeather] = useState<CurrentWeather | null>(null);
@@ -351,6 +355,13 @@ export function FireMap({
     }
   }, [showAllRegions]);
 
+  // AQI heatmap: gridded US AQI under the fire markers, refreshed as the view moves.
+  useEffect(() => {
+    const map = mapInstance.current;
+    if (!map || !showAqi) return;
+    return attachAqiOverlay(map, setAqi);
+  }, [showAqi]);
+
   // Handle layer visibility
   useEffect(() => {
     const map = mapInstance.current;
@@ -494,6 +505,30 @@ export function FireMap({
             <span className={cn("text-sm", showViirs ? "text-white" : "text-white/50 group-hover:text-white/70")}>VIIRS Raw</span>
             <input type="checkbox" className="sr-only" checked={showViirs} onChange={(e) => setShowViirs(e.target.checked)} />
           </label>
+
+          <div className="border-t border-white/[0.08] pt-3">
+            <label className="group flex cursor-pointer items-center gap-3 rounded-[4px] has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#d9831c]">
+              <div
+                className={cn('h-3 w-3 rounded-[3px] border', !showAqi && 'border-white/20')}
+                style={showAqi ? { background: `linear-gradient(90deg, ${AQI_CATEGORIES.map((c) => c.color).join(',')})`, borderColor: 'rgba(255,255,255,0.5)' } : undefined}
+              />
+              <span className={cn('text-sm', showAqi ? 'text-white' : 'text-white/50 group-hover:text-white/70')}>Air quality (AQI)</span>
+              <input type="checkbox" className="sr-only" checked={showAqi} onChange={(e) => setShowAqi(e.target.checked)} />
+            </label>
+            {showAqi && (
+              <div className="mt-2" aria-live="polite">
+                <div className="flex h-2 w-40 overflow-hidden rounded-[2px]" role="img" aria-label="AQI scale: Good, Moderate, Unhealthy for sensitive groups, Unhealthy, Very unhealthy, Hazardous">
+                  {AQI_CATEGORIES.map((c) => <span key={c.index} className="h-full flex-1" style={{ backgroundColor: c.color }} />)}
+                </div>
+                <div className="mt-1 flex w-40 justify-between font-mono text-[9px] tabular-nums text-white/55">
+                  <span>0</span><span>50</span><span>100</span><span>150</span><span>200</span><span>300+</span>
+                </div>
+                <p className="mt-1 max-w-[10rem] font-mono text-[9px] leading-3 text-white/55">
+                  {aqi.status === 'loading' ? 'Loading air quality…' : aqi.status === 'error' ? `${aqi.error ?? 'Air quality unavailable.'} Pan the map to retry.` : 'US AQI · CAMS model via Open-Meteo, ~hourly'}
+                </p>
+              </div>
+            )}
+          </div>
         </div>
 
         <button
