@@ -1,0 +1,59 @@
+# Code owners, mirroring AGENTS.md section 2. Later lines win over earlier ones.
+# Pull requests that touch these paths request a review from the owner.
+#
+# TODO: Jonathan (area 2), Firz (area 4) and Desanda (area 5) are pending their
+# confirmed GitHub logins; their paths fall back to the coordinator until then.
+
+# Default and locked files: coordinator (Evan)
+*                                   @evandakara
+
+# 1 · Data pipeline: Ellvis
+/pipeline/                          @ellviscs
+/public/data/                       @ellviscs
+/src/data/historyApi.ts             @ellviscs
+
+# 2 · API and services: Jonathan (login to confirm)
+/api/                               @evandakara
+/server/                            @evandakara
+/services/                          @evandakara
+/src/data/firmsApi.ts               @evandakara
+/src/data/weatherApi.ts             @evandakara
+/src/data/facilitiesApi.ts          @evandakara
+/src/data/passApi.ts                @evandakara
+/src/data/newsDataApi.ts            @evandakara
+/src/data/locationApi.ts            @evandakara
+
+# 3 · Map and spatial layers: Fadhil
+/src/components/FireMap.tsx                 @fadhilmauludi
+/src/components/ArchiveMapLayers.tsx        @fadhilmauludi
+/src/components/LiveEarlyWarningPanel.tsx   @fadhilmauludi
+/src/components/RegionSelector.tsx          @fadhilmauludi
+/src/components/WeatherInfoCard.tsx         @fadhilmauludi
+/src/components/SatelliteComparison.tsx     @fadhilmauludi
+/src/lib/aoi.ts                             @fadhilmauludi
+/src/lib/basemap.ts                         @fadhilmauludi
+/src/lib/frpStyle.ts                        @fadhilmauludi
+/src/lib/geo.ts                             @fadhilmauludi
+/src/leaflet-theme.css                      @fadhilmauludi
+
+# 4 · Burning calendar and export: Firz (login to confirm)
+/src/components/BurningCalendar.tsx @evandakara
+/src/components/ControlBar.tsx      @evandakara
+/src/lib/calendarData.ts            @evandakara
+/src/lib/colorRamps.ts              @evandakara
+/src/lib/csvExport.ts               @evandakara
+
+# 5 · Inspector and Impact Hub: Desanda (login to confirm)
+/src/components/HotspotInspector.tsx    @evandakara
+/src/components/impact/                 @evandakara
+/src/components/DonationCard.tsx        @evandakara
+/src/components/DonationWidget.tsx      @evandakara
+/src/components/FireCampaignCard.tsx    @evandakara
+/src/pages/ImpactPage.tsx               @evandakara
+/src/lib/dossier.ts                     @evandakara
+/src/lib/hazeCone.ts                    @evandakara
+/src/data/regions.ts                    @evandakara
+/src/data/donationApi.ts                @evandakara
+/src/data/fireCampaigns.ts              @evandakara
+
+# 6 · Landing and EUDR audit: Evan (already covered by the default line)
