@@ -27,13 +27,20 @@ export interface HazeConeGeometry {
 
 const rad = (d: number) => (d * Math.PI) / 180;
 const deg = (r: number) => (r * 180) / Math.PI;
+const MAX_CONE_CACHE = 100;
+const coneCache = new Map<string, HazeConeGeometry>();
+
+export function hazeLocationKey(lat: number, lng: number): string {
+  return `${lat.toFixed(3)},${lng.toFixed(3)}`;
+}
 
 export function destination([lat, lng]: LatLngTuple, bearingDeg: number, km: number): LatLngTuple {
   const d = km / R_KM;
   const b = rad(bearingDeg);
   const p1 = rad(lat);
   const l1 = rad(lng);
-  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
+  const sinP2 = Math.max(-1, Math.min(1, Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b)));
+  const p2 = Math.asin(sinP2);
   const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
   return [deg(p2), ((deg(l2) + 540) % 360) - 180];
 }
@@ -54,17 +61,35 @@ function arc(origin: LatLngTuple, bearing: number, km: number, reverse = false):
 }
 
 export function buildHazeCone(origin: LatLngTuple, windFromDeg: number, windSpeed: number): HazeConeGeometry {
-  const bearingDeg = (windFromDeg + 180) % 360;
-  const kmPerHour = (windSpeed * 3600) / 1000;
+  const safeWindFrom = Number.isFinite(windFromDeg) ? ((windFromDeg % 360) + 360) % 360 : 0;
+  const safeWindSpeed = Number.isFinite(windSpeed) && windSpeed > 0 ? windSpeed : 0;
+  const cacheKey = `${hazeLocationKey(origin[0], origin[1])}:${Math.round(safeWindFrom)}:${safeWindSpeed.toFixed(1)}`;
+  const cached = coneCache.get(cacheKey);
+  if (cached) return cached;
+
+  const bearingDeg = (safeWindFrom + 180) % 360;
+  const kmPerHour = (safeWindSpeed * 3600) / 1000;
   let prev = 0;
   const bands = CONE_HOURS.map((hours) => {
-    const toKm = Math.max(kmPerHour * hours, 1);
+    const toKm = Math.max(kmPerHour * hours, prev + 1);
     const polygon = prev === 0 ? [origin, ...arc(origin, bearingDeg, toKm)] : [...arc(origin, bearingDeg, prev), ...arc(origin, bearingDeg, toKm, true)];
     const band = { hours, fromKm: prev, toKm, polygon };
     prev = toKm;
     return band;
   });
-  return { origin, bearingDeg, windSpeed, bands, outline: [origin, ...arc(origin, bearingDeg, prev)] };
+  const result: HazeConeGeometry = {
+    origin,
+    bearingDeg,
+    windSpeed: safeWindSpeed,
+    bands,
+    outline: [origin, ...arc(origin, bearingDeg, prev)],
+  };
+  if (coneCache.size >= MAX_CONE_CACHE) {
+    const oldest = coneCache.keys().next().value;
+    if (oldest !== undefined) coneCache.delete(oldest);
+  }
+  coneCache.set(cacheKey, result);
+  return result;
 }
 
 /** Which band a point falls in, or null if it is outside the cone. */
