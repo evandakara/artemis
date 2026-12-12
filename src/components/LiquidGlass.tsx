@@ -55,10 +55,34 @@ export function LiquidGlass({ children, className, contentClassName, radius = 14
     let instance: ContainerInstance | null = null;
     let observer: ResizeObserver | null = null;
 
+    let io: IntersectionObserver | null = null;
+    let idle = 0;
+    let settleTimer = 0;
+
     (async () => {
       // Snapshot only once layout is final: fonts loaded and the page-enter animation over.
       await document.fonts?.ready;
       await new Promise((r) => setTimeout(r, 700));
+      if (cancelled) return;
+      // The page snapshot is the heaviest main-thread job on the landing page. Keep it out of
+      // the hero's intro: take it in idle time once the intro has settled, or earlier if a
+      // glass panel is about to scroll into view.
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const go = () => {
+          if (done) return;
+          done = true;
+          io?.disconnect();
+          io = null;
+          window.clearTimeout(settle);
+          if ('requestIdleCallback' in window) idle = window.requestIdleCallback(() => resolve(), { timeout: 800 });
+          else resolve();
+        };
+        const settle = window.setTimeout(go, 3500);
+        settleTimer = settle;
+        io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && go(), { rootMargin: '0px 0px 10% 0px' });
+        io.observe(host);
+      });
       if (cancelled) return;
       const { Container } = await import('@/vendor/liquid-glass/container');
       if (cancelled) return;
@@ -80,6 +104,9 @@ export function LiquidGlass({ children, className, contentClassName, radius = 14
 
     return () => {
       cancelled = true;
+      io?.disconnect();
+      window.clearTimeout(settleTimer);
+      if (idle && 'cancelIdleCallback' in window) window.cancelIdleCallback(idle);
       observer?.disconnect();
       if (instance) {
         const inst = instance;

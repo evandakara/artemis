@@ -51,6 +51,7 @@ export function LandingAtmosphere() {
     const puffs: Puff[] = [];
     let last = performance.now();
     let raf = 0;
+    let dirty = true;
     let lastPt: { x: number; y: number } | null = null;
 
     const measure = () => {
@@ -122,6 +123,18 @@ export function LandingAtmosphere() {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const sy = window.scrollY;
+      const embersOnScreen = sy + vh > top && sy < bottom;
+      // Nothing to draw (no smoke, embers off screen): skip the full-viewport clear and
+      // gradient work. The canvas is already blank from the last frame that drew.
+      if (puffs.length === 0 && !embersOnScreen) {
+        if (dirty) {
+          ctx.clearRect(0, 0, vw, vh);
+          dirty = false;
+        }
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      dirty = true;
       ctx.clearRect(0, 0, vw, vh);
 
       // Smoke first, so embers glow through it. Added light, so it reads as a faint glow on the dark hero.
@@ -154,7 +167,7 @@ export function LandingAtmosphere() {
       }
 
       // Embers, only where the range overlaps the viewport.
-      if (sy + vh > top && sy < bottom) {
+      if (embersOnScreen) {
         ctx.globalCompositeOperation = 'lighter';
         const span = Math.max(1, bottom - top);
         for (const e of embers) {

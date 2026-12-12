@@ -236,12 +236,12 @@ class Container {
   initWebGL() {
     if (!Container.pageSnapshot || !this.gl) return
 
-    const img = new Image()
-    img.src = Container.pageSnapshot.toDataURL()
-    img.onload = () => {
-      this.setupShader(img)
-      this.webglInitialized = true
-    }
+    // Artemis: upload the snapshot canvas directly. The original encoded the whole-page
+    // canvas to a PNG data URL and decoded it again, once per glass panel, which took
+    // seconds of main-thread time on the landing page. WebGL accepts a canvas as a texture
+    // source, so the result is pixel-identical.
+    this.setupShader(Container.pageSnapshot)
+    this.webglInitialized = true
   }
 
   setupShader(image) {
