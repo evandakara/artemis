@@ -7,6 +7,7 @@ import { handleAirGrid } from './server/handlers/airgrid.js';
 import { handleFacilities } from './server/handlers/facilities.js';
 import { handleFirms } from './server/handlers/firms.js';
 import { handleGlobe } from './server/handlers/globe.js';
+import { handleMidtransCharge, handleMidtransStatus } from './server/handlers/midtrans.js';
 import { handleNews } from './server/handlers/news.js';
 import { handleTle } from './server/handlers/tle.js';
 import { handleWeather } from './server/handlers/weather.js';
@@ -18,8 +19,21 @@ setDefaultResultOrder('ipv4first');
  * Serves /api/firms and /api/weather during `vite dev` / `vite preview` with the
  * same handlers the Vercel functions use, so keys stay server-side locally too.
  */
+/** Reads a small request body (POST routes such as the Midtrans charge). */
+function readBody(req: Connect.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk: Buffer) => {
+      data += chunk.toString();
+      if (data.length > 4000) req.destroy();
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
 function apiDevServer(env: Record<string, string>): Plugin {
-  const routes: Record<string, (params: URLSearchParams, env: Record<string, string>) => Promise<ProxyResult>> = {
+  const routes: Record<string, (params: URLSearchParams, env: Record<string, string>, body?: string) => Promise<ProxyResult>> = {
     '/api/firms': handleFirms,
     '/api/weather': handleWeather,
     '/api/tle': (params) => handleTle(params),
@@ -28,6 +42,8 @@ function apiDevServer(env: Record<string, string>): Plugin {
     '/api/air': handleAir,
     '/api/airgrid': (params) => handleAirGrid(params),
     '/api/globe': (_params, env) => handleGlobe(env),
+    '/api/midtrans-charge': handleMidtransCharge,
+    '/api/midtrans-status': handleMidtransStatus,
   };
 
   const middleware: Connect.NextHandleFunction = async (req, res, next) => {
@@ -35,7 +51,8 @@ function apiDevServer(env: Record<string, string>): Plugin {
     const handler = routes[url.pathname];
     if (!handler) return next();
     try {
-      const result = await handler(url.searchParams, env);
+      const body = req.method === 'POST' ? await readBody(req) : undefined;
+      const result = await handler(url.searchParams, env, body);
       res.statusCode = result.status;
       res.setHeader('Content-Type', result.contentType);
       res.end(result.body);

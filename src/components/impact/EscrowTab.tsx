@@ -5,9 +5,11 @@ import { DonationWidget } from '@/components/DonationWidget';
 import { MONTH_LABELS } from '@/data/historyApi';
 import { formatCountdown, predictNextPasses, SWATH_EDGE_ELEVATION_DEG, type PassPrediction } from '@/data/passApi';
 import { readLocal, writeLocal } from '@/lib/localStore';
+import type { Contribution } from '@/lib/csrLedger';
 import { cn } from '@/lib/utils';
+import { CsrContribution } from './CsrContribution';
 import type { HubContext } from './hubContext';
-import { btnGhost, btnPrimary, InfoTip, LiveTag, Panel, SimTag, SubHead } from './shared';
+import { InfoTip, LiveTag, Panel, SimTag, SubHead } from './shared';
 
 const idr = new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 });
 const TRIGGER_Z = 1.5;
@@ -17,14 +19,16 @@ interface Pledge {
   at: string;
   amount: number;
   kind: 'retainer' | 'csr';
+  /** Midtrans order the pledge came from; stops one payment being counted twice. */
+  orderId?: string;
 }
 
 const ACTIONS = [
   {
     id: 'pledge',
-    label: 'Pledge to the pool',
+    label: 'Fund as a company',
     Icon: PiggyBank,
-    blurb: 'Fund prevention before fires start. Pledges pay local communities for keeping high-risk weeks fire-free.',
+    blurb: 'Company CSR: fund fire prevention before the season peaks. Pay with a Midtrans sandbox test transaction and get an impact certificate that cites this region’s fire calendar.',
   },
   {
     id: 'groups',
@@ -224,86 +228,17 @@ function EscrowStepper({ steps }: { steps: { title: string; status: string; stat
   );
 }
 
-function PledgeFlow({ poolKey, onPledged }: { poolKey: string; onPledged: () => void }) {
-  const [kind, setKind] = useState<Pledge['kind']>('retainer');
-  const [amount, setAmount] = useState(100_000);
-  const [stage, setStage] = useState<'choose' | 'code' | 'done'>('choose');
-  const presets = kind === 'retainer' ? [50_000, 100_000, 500_000] : [10_000_000, 50_000_000, 250_000_000];
-
-  const confirm = () => {
-    const pledges = readLocal<Pledge[]>(poolKey, []);
-    writeLocal(poolKey, [...pledges, { at: new Date().toISOString(), amount, kind }]);
-    setStage('done');
-    onPledged();
-  };
-
-  return (
-    <div>
-      <SubHead
-        right={
-          <SimTag
-            info="A walkthrough only: no payment is made and no real QRIS code is created. In a real launch this step would go through a licensed payment gateway. Pledges are saved in this browser only."
-          />
-        }
-      >
-        Who is pledging?
-      </SubHead>
-      <fieldset className="mt-2.5">
-        <legend className="sr-only">Who is pledging</legend>
-        <div className="grid grid-cols-2 gap-1 rounded-[6px] border border-white/[0.12] bg-[#0b0b0b] p-1">
-          {(['retainer', 'csr'] as const).map((k) => (
-            <label key={k} className={cn('cursor-pointer rounded-[4px] px-2.5 py-1.5 text-center text-[12px] transition-colors', kind === k ? 'bg-white/[0.1] text-white' : 'text-white/60 hover:text-white/85')}>
-              <input type="radio" name="pledge-kind" className="sr-only" checked={kind === k} onChange={() => { setKind(k); setAmount(k === 'retainer' ? 100_000 : 50_000_000); setStage('choose'); }} />
-              <span className="font-semibold">{k === 'retainer' ? 'Individual' : 'Company'}</span>
-              <span className="ml-1 text-[11px] text-white/45">{k === 'retainer' ? 'QRIS' : 'CSR'}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      <div className="mt-2 grid grid-cols-3 gap-1.5" role="group" aria-label="Amount">
-        {presets.map((p) => (
-          <button key={p} type="button" aria-pressed={amount === p} onClick={() => { setAmount(p); setStage('choose'); }} className={cn(btnGhost, 'px-1.5 normal-case tracking-normal', amount === p && 'border-accent-400/60 bg-accent-500/10 text-accent-200')}>
-            {idr.format(p).replace(/\s/g, ' ')}
-          </button>
-        ))}
-      </div>
-      {stage === 'choose' && (
-        <button type="button" className={cn(btnPrimary, 'cta-glow mt-3 w-full py-2.5')} onClick={() => setStage('code')}>
-          Continue
-        </button>
-      )}
-      {stage === 'code' && (
-        <div className="msg-in mt-2.5 flex items-center gap-3">
-          <div className="relative grid h-20 w-20 shrink-0 grid-cols-8 gap-[2px] overflow-hidden rounded-[4px] border border-white/[0.14] bg-white/[0.04] p-1.5" aria-label="Placeholder pattern, not a payment code" role="img">
-            {Array.from({ length: 64 }, (_, i) => (
-              <span key={i} className={((i * 37 + amount / 1000) % 5) < 2 ? 'bg-white/35' : 'bg-transparent'} />
-            ))}
-            <span className="absolute inset-0 flex rotate-[-20deg] items-center justify-center font-mono text-[11px] font-bold tracking-[0.2em] text-[#c4b5fd]">DEMO</span>
-          </div>
-          <div className="min-w-0">
-            <p className="text-[12px] leading-5 text-white/70">{idr.format(amount)} to the {kind === 'retainer' ? 'prevention' : 'company protection'} pool</p>
-            <button type="button" className={cn(btnPrimary, 'mt-1.5')} onClick={confirm}>
-              Record pledge
-            </button>
-          </div>
-        </div>
-      )}
-      {stage === 'done' && (
-        <p className="pop-in mt-2.5 flex items-center gap-1.5 text-[12px] text-[#6ee7b7]">
-          <Check className="h-3.5 w-3.5" /> Pledge recorded.{' '}
-          <button type="button" className="text-white/60 underline decoration-dotted underline-offset-2 hover:text-white" onClick={() => setStage('choose')}>
-            Add another
-          </button>
-        </p>
-      )}
-    </div>
-  );
-}
-
 export function EscrowTab({ ctx, onViewLocation }: { ctx: HubContext; onViewLocation?: (lat: number, lng: number, zoom: number) => void }) {
   const poolKey = `artemis:pool:${ctx.calendarRegion.id}`;
   const [pool, setPool] = useState<Pledge[]>(() => readLocal<Pledge[]>(poolKey, []));
   useEffect(() => setPool(readLocal<Pledge[]>(poolKey, [])), [poolKey]);
+  // A confirmed Midtrans payment funds the region's pool; the order id keeps a re-check from counting it twice.
+  const recordPaid = (c: Contribution) => {
+    const pledges = readLocal<Pledge[]>(poolKey, []);
+    if (pledges.some((p) => p.orderId === c.orderId)) return;
+    writeLocal(poolKey, [...pledges, { at: c.paidAt ?? c.at, amount: c.amount, kind: 'csr' as const, orderId: c.orderId }]);
+    setPool(readLocal<Pledge[]>(poolKey, []));
+  };
   const total = pool.reduce((s, p) => s + p.amount, 0);
   const live = ctx.target.live;
   const verified = !!live && live.confidence >= 50;
@@ -336,7 +271,7 @@ export function EscrowTab({ ctx, onViewLocation }: { ctx: HubContext; onViewLoca
     <div className="space-y-4">
       <Panel
         title="Proof-of-extinguish escrow"
-        tag={<SimTag info="A simulated escrow to show the idea: no money moves. Pledges are saved in this browser only." />}
+        tag={<SimTag info="A simulated escrow to show the idea. Company payments use Midtrans Sandbox test credentials, so no real money moves. Contributions are saved in this browser only." />}
         bodyClassName="pt-6 pb-4"
       >
         <EscrowStepper steps={steps} />
@@ -380,7 +315,7 @@ export function EscrowTab({ ctx, onViewLocation }: { ctx: HubContext; onViewLoca
           </p>
           {action === 'pledge' ? (
             <div key="pledge" id="action-pledge" role="tabpanel" className="tab-panel-in lg:min-h-0 lg:overflow-y-auto">
-              <PledgeFlow poolKey={poolKey} onPledged={() => setPool(readLocal<Pledge[]>(poolKey, []))} />
+              <CsrContribution ctx={ctx} onPaid={recordPaid} />
             </div>
           ) : (
             <div key="groups" id="action-groups" role="tabpanel" className="tab-panel-in flex min-h-0 flex-1 flex-col">
