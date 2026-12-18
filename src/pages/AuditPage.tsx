@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { Link, useSearchParams } from 'react-router-dom';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { ArrowLeft, CheckCircle2, FileDown, FileText, FileUp, Info, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, FileDown, FileText, FileUp, Info, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
 
 import {
-  cellOutline, DEMO_PLOTS, EUDR_CUTOFF, parseCsvRing, parseGeoJson, runAudit, validatePlot,
-  type AuditPlot, type AuditResult,
+  cellOutline, DEMO_PLOTS, EUDR_CUTOFF, inspectRing, isCore, parseCsvRing, parseGeoJson, runAudit, verdictLabel,
+  type AuditDetection, type AuditPlot, type AuditResult, type RingFix,
 } from '@/lib/audit';
 import { auditCsv, auditSlug, auditStatementHtml } from '@/lib/auditReport';
 import { downloadText } from '@/lib/csvExport';
@@ -99,6 +99,37 @@ function Timeline({ result }: { result: AuditResult }) {
   );
 }
 
+const metres = (km: number) => (km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`);
+
+function DetectionTable({ rows, showPosition }: { rows: AuditDetection[]; showPosition: boolean }) {
+  return (
+    <div className="max-h-72 overflow-auto">
+      <table className="w-full text-left font-mono text-[11px] tabular-nums">
+        <thead className="sticky top-0 bg-[#0f0f0f] text-white/60">
+          <tr>
+            <th className="py-1.5 pr-3 font-medium">Date</th><th className="pr-3 font-medium">UTC</th><th className="pr-3 font-medium">Lat, lon</th>
+            <th className="pr-3 font-medium">Satellite</th><th className="pr-3 font-medium">Conf.</th><th className="pr-3 font-medium">FRP MW</th>
+            {showPosition && <th className="font-medium">Position</th>}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-white/[0.06] text-white/80">
+          {rows.map((d, i) => (
+            <tr key={i}>
+              <td className="py-1.5 pr-3">{d.date}</td><td className="pr-3">{d.time}</td><td className="pr-3">{d.lat.toFixed(4)}, {d.lng.toFixed(4)}</td>
+              <td className="pr-3">{d.satellite}</td><td className="pr-3">{d.confidence}</td><td className="pr-3">{d.frp.toFixed(1)}</td>
+              {showPosition && (
+                <td className={isCore(d) ? 'text-white/80' : 'text-[#fdba74]'}>
+                  {isCore(d) ? 'Inside' : `Edge · ${metres(d.edgeKm)} in`}
+                </td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function AuditPage() {
   const [params, setParams] = useSearchParams();
   const [plot, setPlot] = useState<AuditPlot | null>(() => plotFromParams(params));
@@ -107,11 +138,15 @@ export function AuditPage() {
   const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  // Step 2 of the flow: every plot is checked before the audit runs, and problems come with
+  // one-click repairs instead of a dead end.
+  const check = useMemo(() => (plot ? inspectRing(plot.ring) : null), [plot]);
+  const [yearFilter, setYearFilter] = useState<number | null>(null);
+
   useEffect(() => {
-    if (!plot) return;
-    const problem = validatePlot(plot.ring);
-    if (problem) {
-      setState({ status: 'error', error: problem });
+    setYearFilter(null);
+    if (!plot || !check || check.problem) {
+      setState({ status: 'idle' });
       return;
     }
     let cancelled = false;
@@ -122,7 +157,13 @@ export function AuditPage() {
     return () => {
       cancelled = true;
     };
-  }, [plot]);
+  }, [plot, check]);
+
+  const applyFix = (fix: RingFix) => {
+    if (!plot) return;
+    const fixed = fix.apply(plot.ring);
+    setPlot({ ...plot, ring: fixed, note: [plot.note, `Fixed before the audit: ${fix.label.toLowerCase()} (${fixed.length} vertices).`].filter(Boolean).join(' ') });
+  };
 
   const chooseDemo = (i: number) => {
     setPlot(DEMO_PLOTS[i]);
@@ -148,8 +189,7 @@ export function AuditPage() {
         if (g.name) name = `${g.name} (${file.name})`;
         if (g.parts > 1) note = `The file has ${g.parts} polygons; the largest was audited.`;
       }
-      const problem = validatePlot(ring);
-      if (problem) throw new Error(problem);
+      if (ring.length === 0) throw new Error('No coordinates were found in the file.');
       setPlot({ name, source: 'upload', ring, note });
       setParams({}, { replace: true });
     } catch (e: unknown) {
@@ -166,8 +206,13 @@ export function AuditPage() {
 
   const r = state.result;
   const pass = r?.verdict === 'PASS';
+  const label = r ? verdictLabel(r) : null;
   const dets = r?.post.detections;
+  const nearby = r?.post.nearby;
   const detDays = useMemo(() => (dets ? new Set(dets.map((d) => d.date)).size : 0), [dets]);
+  const coreCount = useMemo(() => (dets ? dets.filter(isCore).length : 0), [dets]);
+  const detYears = useMemo(() => (dets ? [...new Set(dets.map((d) => Number(d.date.slice(0, 4))))].sort((a, b) => b - a) : []), [dets]);
+  const shownDets = useMemo(() => (dets && yearFilter ? dets.filter((d) => d.date.startsWith(String(yearFilter))) : dets ?? []), [dets, yearFilter]);
 
   const openStatement = () => {
     if (!r) return;
@@ -193,7 +238,7 @@ export function AuditPage() {
         <div className="space-y-4">
           <div>
             <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-white/60">EUDR & burn-risk audit</p>
-            <h1 className="mt-1 font-mono text-xl font-semibold text-white">20-year zero-burn verification</h1>
+            <h1 className="mt-1 font-mono text-xl font-semibold text-white">Satellite burn screen for a plot</h1>
             <p className="mt-2 text-[13px] leading-5 text-white/65">
               Check a plot boundary against 26 years of harmonized MODIS + VIIRS fire detections and the EUDR cutoff of {EUDR_CUTOFF}.
             </p>
@@ -237,8 +282,13 @@ export function AuditPage() {
           {plot && (
             <Section title="Plot under audit">
               <p className="text-[13px] font-medium text-white/85">{plot.name}</p>
-              {r && <p className="mt-1 font-mono text-[11px] tabular-nums text-white/60">{r.areaKm2 < 1 ? `${(r.areaKm2 * 100).toFixed(1)} ha` : `${r.areaKm2.toFixed(2)} km²`} · {plot.ring.length} vertices · {r.cells.length} archive cells</p>}
+              {check && (
+                <p className="mt-1 font-mono text-[11px] tabular-nums text-white/60">
+                  {check.problem ? 'Needs a fix' : check.areaKm2 < 1 ? `${(check.areaKm2 * 100).toFixed(1)} ha` : `${check.areaKm2.toFixed(2)} km²`} · {check.vertices} vertices{r ? ` · ${r.cells.length} archive cells` : ''}
+                </p>
+              )}
               {plot.note && <p className="mt-1.5 text-[11px] leading-4 text-white/55">{plot.note}</p>}
+              {check?.notes.map((n) => <p key={n} className="mt-1.5 text-[11px] leading-4 text-white/55">{n}</p>)}
             </Section>
           )}
         </div>
@@ -255,22 +305,49 @@ export function AuditPage() {
               <div className="mt-3 h-1 overflow-hidden rounded-[1px] bg-white/[0.08]"><div className="h-full bg-accent-500 transition-all" style={{ width: `${(state.progress ?? 0) * 100}%` }} /></div>
             </div>
           )}
+          {plot && check?.problem && (
+            <section aria-labelledby="check-title" className="rounded-[4px] border border-[#fdba74]/35 bg-[#fdba74]/[0.05] px-4 py-4">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#fdba74]" />
+                <div className="min-w-0">
+                  <h2 id="check-title" className="font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#fdba74]">Check the boundary before the audit</h2>
+                  <p role="alert" className="mt-1 max-w-2xl text-[13px] leading-5 text-white/80">{check.problem}</p>
+                  {check.fixes.length > 0 && (
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      {check.fixes.map((fix, i) => (
+                        <button
+                          key={fix.label}
+                          type="button"
+                          onClick={() => applyFix(fix)}
+                          className={cn('rounded-[4px] border px-3 py-2.5 text-left transition-colors', i === 0 ? 'border-accent-400/60 bg-accent-400/[0.08] hover:bg-accent-400/[0.14]' : 'border-white/[0.14] hover:border-white/30')}
+                        >
+                          <span className="flex items-center gap-2 text-[13px] font-semibold text-white/90"><Wrench className="h-3.5 w-3.5" /> {fix.label}</span>
+                          <span className="mt-0.5 block text-[11px] leading-4 text-white/60">{fix.detail}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <p className="mt-3 text-[11px] leading-4 text-white/55">Or fix the file and upload it again. Nothing is changed in your original file.</p>
+                </div>
+              </div>
+            </section>
+          )}
           {state.status === 'error' && <p role="alert" className="rounded-[4px] border border-[#fca5a5]/30 bg-[#fca5a5]/[0.05] px-4 py-3 text-[13px] text-[#fca5a5]">{state.error}</p>}
 
           {r && state.status === 'done' && (
             <>
-              <section aria-label="EUDR verdict" className={cn('rounded-[4px] border px-4 py-4', pass ? 'border-[#6ee7b7]/35 bg-[#6ee7b7]/[0.05]' : 'border-[#fca5a5]/40 bg-[#fca5a5]/[0.06]')}>
+              <section aria-label="Burn screen result" className={cn('rounded-[4px] border px-4 py-4', pass ? 'border-[#6ee7b7]/35 bg-[#6ee7b7]/[0.05]' : 'border-[#fca5a5]/40 bg-[#fca5a5]/[0.06]')}>
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-3">
                     {pass ? <ShieldCheck className="mt-0.5 h-8 w-8 shrink-0 text-[#6ee7b7]" /> : <ShieldAlert className="mt-0.5 h-8 w-8 shrink-0 text-[#fca5a5]" />}
                     <div>
-                      <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-white/60">EUDR post-2020 zero-burn screen</p>
-                      <p className={cn('mt-0.5 font-mono text-2xl font-bold tracking-[0.04em]', pass ? 'text-[#6ee7b7]' : 'text-[#fca5a5]')}>{pass ? 'PASS' : 'FLAGGED'}</p>
+                      <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-white/60">Post-2020 burn screen · EUDR supporting evidence</p>
+                      <p className={cn('mt-0.5 font-mono text-xl font-bold tracking-[0.02em] sm:text-2xl', pass ? 'text-[#6ee7b7]' : 'text-[#fca5a5]')}>{label?.title}</p>
                       <p className="mt-1 max-w-xl text-[13px] leading-5 text-white/75">
                         {r.verdictBasis === 'detection'
                           ? pass
                             ? `No fire detection inside the plot since ${EUDR_CUTOFF}.`
-                            : `${dets?.length} detections inside the plot on ${detDays} days since ${EUDR_CUTOFF}.`
+                            : `${dets?.length} detections inside the plot on ${detDays} days since ${EUDR_CUTOFF}${coreCount < (dets?.length ?? 0) ? `; ${(dets?.length ?? 0) - coreCount} of them sit within half a pixel of the boundary, so their fire may have been just outside` : ''}.`
                           : pass
                             ? `No fire activity in the ${r.cells.length === 1 ? 'archive cell' : `${r.cells.length} archive cells`} overlapping the plot since ${EUDR_CUTOFF}.`
                             : `${r.post.cellDays.toFixed(1)} fire cell-days in the cells overlapping the plot since ${EUDR_CUTOFF}.`}
@@ -278,18 +355,18 @@ export function AuditPage() {
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" className={btnPrimary} onClick={openStatement}><FileText className="h-3.5 w-3.5" /> Due diligence statement (PDF)</button>
+                    <button type="button" className={btnPrimary} onClick={openStatement}><FileText className="h-3.5 w-3.5" /> Burn screening report (PDF)</button>
                     <button type="button" className={btnGhost} onClick={() => downloadText(`${auditSlug(r)}_audit_log.csv`, auditCsv(r))}><FileDown className="h-3.5 w-3.5" /> 20-year audit log (CSV)</button>
                   </div>
                 </div>
                 <p className="mt-3 flex gap-2 border-t border-white/[0.1] pt-3 text-[12px] leading-5 text-white/65">
                   <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>
-                    <strong className="font-semibold text-white/80">Rule:</strong> pass when no satellite fire detection (static industrial and volcanic heat removed) falls{' '}
+                    <strong className="font-semibold text-white/80">Scope:</strong> this checks satellite-detected fire only. It is not an EUDR compliance decision: clearing without fire is not visible here, and a detection does not show cause or responsibility.{' '}
+                    <strong className="font-semibold text-white/80">Rule:</strong> no burning is reported when no satellite fire detection (static industrial and volcanic heat removed) falls{' '}
                     {r.verdictBasis === 'detection'
                       ? 'inside the exact polygon after 31 Dec 2020, using 375 m VIIRS and 1 km MODIS detections.'
-                      : `in any ~5 km² archive cell overlapping the plot after 31 Dec 2020. This province has no detection-level archive, so the screen is conservative: fires near the plot count too.`}{' '}
-                    Burning is one deforestation indicator, not proof either way.
+                      : `in any ~5 km² archive cell overlapping the plot after 31 Dec 2020. This province has no detection-level archive, so the screen is conservative: fires near the plot count too.`}
                   </span>
                 </p>
               </section>
@@ -327,19 +404,48 @@ export function AuditPage() {
 
               {dets && dets.length > 0 && (
                 <Section title={`Detections inside the plot since 2021 · ${dets.length}`}>
-                  <div className="max-h-64 overflow-auto">
-                    <table className="w-full text-left font-mono text-[11px] tabular-nums">
-                      <thead className="sticky top-0 bg-[#0f0f0f] text-white/60">
-                        <tr><th className="py-1.5 pr-3 font-medium">Date</th><th className="pr-3 font-medium">UTC</th><th className="pr-3 font-medium">Lat, lon</th><th className="pr-3 font-medium">Satellite</th><th className="pr-3 font-medium">Conf.</th><th className="font-medium">FRP MW</th></tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/[0.06] text-white/80">
-                        {dets.map((d, i) => (
-                          <tr key={i}><td className="py-1.5 pr-3">{d.date}</td><td className="pr-3">{d.time}</td><td className="pr-3">{d.lat.toFixed(4)}, {d.lng.toFixed(4)}</td><td className="pr-3">{d.satellite}</td><td className="pr-3">{d.confidence}</td><td>{d.frp.toFixed(1)}</td></tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <dl className="mb-3 grid gap-px overflow-hidden rounded-[4px] border border-white/[0.1] bg-white/[0.08] sm:grid-cols-3">
+                    {[
+                      ['Well inside', coreCount, 'more than half a pixel from the boundary'],
+                      ['At the edge', dets.length - coreCount, 'within half a pixel: the fire may be just outside'],
+                      ['Just outside', nearby?.length ?? 0, 'context only, not counted in the result'],
+                    ].map(([k, v, sub]) => (
+                      <div key={k} className="bg-[#0d0d0d] px-3 py-2.5">
+                        <dt className="font-mono text-[10px] uppercase tracking-[0.1em] text-white/55">{k}</dt>
+                        <dd className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-white">{v}</dd>
+                        <dd className="text-[11px] leading-4 text-white/55">{sub}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {detYears.length > 1 && (
+                    <div role="group" aria-label="Filter detections by year" className="mb-2 flex flex-wrap gap-1.5">
+                      {[null, ...detYears].map((y) => (
+                        <button
+                          key={y ?? 'all'}
+                          type="button"
+                          aria-pressed={yearFilter === y}
+                          onClick={() => setYearFilter(y)}
+                          className={cn('rounded-full border px-2.5 py-1 font-mono text-[10px] tabular-nums transition-colors', yearFilter === y ? 'border-accent-400/60 bg-accent-400/[0.1] text-accent-100' : 'border-white/[0.14] text-white/65 hover:text-white')}
+                        >
+                          {y ?? 'All years'}{y ? ` · ${dets.filter((d) => d.date.startsWith(String(y))).length}` : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <DetectionTable rows={shownDets} showPosition />
+                  <p className="mt-2 text-[11px] leading-4 text-white/55">A detection marks the centre of a 375 m (VIIRS) or 1 km (MODIS) pixel; the burning area can be anywhere inside that pixel.</p>
                 </Section>
+              )}
+              {nearby && nearby.length > 0 && (
+                <details className="rounded-[4px] border border-white/[0.12] bg-[#0f0f0f]">
+                  <summary className="cursor-pointer px-4 py-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-white/75">
+                    Just outside the plot since 2021 · {nearby.length}
+                  </summary>
+                  <div className="px-4 pb-3">
+                    <p className="mb-2 text-[11px] leading-4 text-white/55">Centres outside the boundary whose pixel still reaches it. They do not change the result, but a reviewer may want to see them.</p>
+                    <DetectionTable rows={nearby} showPosition={false} />
+                  </div>
+                </details>
               )}
               {pass && r.verdictBasis === 'detection' && r.post.cellDays > 0 && (
                 <p className="flex gap-2 text-[12px] leading-5 text-white/65">

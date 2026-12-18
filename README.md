@@ -235,7 +235,7 @@ src/data/             Typed loaders for the archive and APIs
 - Satellites miss fires under persistent cloud. The inspector warns when nearby fires seen yesterday are missing today.
 - Detection positions carry pixel-size uncertainty: 375 m (VIIRS) or 1 km (MODIS) at nadir, and more toward the swath edge.
 - The haze cone is straight-line advection from the current surface wind, not a dispersion model.
-- An EUDR PASS screens for burning only. Clearing without fire is not detected.
+- An EUDR "No burning detected" result screens for burning only. Clearing without fire is not detected, and the audit is never a compliance decision.
 
 Artemis is a decision-support tool. Satellite detections are observations, not incident-command instructions or evacuation orders, and they need field confirmation.
 
