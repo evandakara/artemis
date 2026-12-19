@@ -24,7 +24,7 @@ Evan is the coordinator and also owns area 6. Usernames marked "to confirm" are 
 | 3 · Map and spatial layers | Fadhil | `fadhilmauludi` | `src/components/{FireMap,ArchiveMapLayers,LiveEarlyWarningPanel,RegionSelector,WeatherInfoCard,SatelliteComparison}.tsx`, `src/lib/{aoi,basemap,frpStyle,geo}.ts`, `src/leaflet-theme.css`, `src/types/map.ts` |
 | 4 · Burning calendar and export | Firz | _to confirm_ | `src/components/{BurningCalendar,ControlBar}.tsx`, `src/lib/{calendarData,colorRamps,csvExport}.ts` |
 | 5 · Inspector and Impact Hub | Desanda | _to confirm_ | `src/components/HotspotInspector.tsx`, `src/components/impact/**`, `src/components/{DonationCard,DonationWidget,FireCampaignCard}.tsx`, `src/pages/ImpactPage.tsx`, `src/lib/{dossier,hazeCone}.ts`, `src/data/{regions,donationApi,fireCampaigns}.ts` |
-| 6 · Landing and EUDR audit | Evan | `evandakara` | `src/components/landing/**`, `src/components/about/**`, `src/components/{ArtemisLanding,LandingExtras,NewsSlider,AboutModal,LiquidGlass}.tsx`, `src/pages/{LandingPage,AuditPage}.tsx`, `src/lib/{audit,auditReport}.ts`, `src/logo & team/**` |
+| 6 · Landing and EUDR audit | Evan | `evandakara` | `src/components/landing/**`, `src/components/about/**`, `src/components/{ArtemisLanding,LandingExtras,NewsSlider,AboutModal,LiquidGlass}.tsx`, `src/pages/{LandingPage,AuditPage}.tsx`, `src/lib/{audit,auditReport,auditClient,audit.worker}.ts`, `src/logo & team/**` |
 
 Each owner may also add new files inside their own folders, and new domain type files
 `src/types/<domain>.ts` for their area (see section 5). A file not listed here belongs to the
@@ -132,7 +132,7 @@ From the improvement notes of 6 December 2026 and the performance review.
 | 3 | Canvas renderer for live points in `FireMap` (they are SVG today, one DOM node per point). Cache `cellToBoundary` results and filter by bounding box first. AQI badge or layer on the map. |
 | 4 | Move `loadAoiCalendar` into a Web Worker. CSV export from live FIRMS data for areas outside the archive, clearly labelled as live. |
 | 5 | CSR pledge request flow (company-focused, still tagged SIMULATED, produces a commitment PDF). Haze Shield panel using `/api/facilities`. Watchdog CSV from live detections outside Indonesia; the dossier stays n/a there. |
-| 6 | Home page performance (measure with Lighthouse first). EUDR: debug the upload that reads as 75 million km² (likely lat/lng column order or a malformed ring), CSV of points to boundary to PDF report, and move `runAudit` and `parseCsvRing` into a Web Worker. The audit limit is 10,000 km². |
+| 6 | Home page performance (measure with Lighthouse first). EUDR sprints 1–2 done (plain result wording, boundary checks with fixes, edge detections, Web Worker, plots up to 250,000 km², batch audits of up to 500 plots). Sprint 3: KML/KMZ, shareable links, PDF with map and hash, GeoJSON export, step-by-step flow. Map preview and drawing wait for the MapLibre decision. |
 | Coordinator | Integration commits in locked files after each round of merges. |
 
 Dependencies: owner 3 consumes owner 1's tile format, and the browser FIRMS client consumes owner 2's

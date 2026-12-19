@@ -6,12 +6,13 @@
 //    masked) for every cell that overlaps the plot. Available everywhere in Indonesia.
 //  - detection level: 375 m / 1 km detections inside the exact polygon, for the five
 //    provinces with detection archives, from 2021 (the EUDR window) onward.
-import { cellToBoundary, latLngToCell, polygonToCells } from 'h3-js';
+import { cellToBoundary, cellToLatLng, cellToParent, latLngToCell, polygonToCells } from 'h3-js';
 
-import { fetchArchiveHotspots, fetchHexYear } from '@/data/historyApi';
+import { fetchArchiveHotspots, fetchHexYear, type HexYear } from '@/data/historyApi';
 import { INDONESIA_PROVINCES } from '@/data/regions';
-import { aoiAreaKm2, aoiContains, archiveCell, haversineKm, type LatLng } from '@/lib/aoi';
+import { aoiAreaKm2, archiveCell, haversineKm, type LatLng } from '@/lib/aoi';
 import { platformName } from '@/lib/platforms';
+import { hexTilePath, type HexTileIndex } from '@/types/archive';
 
 export const EUDR_CUTOFF = '2020-12-31';
 const FIRST_POST_YEAR = 2021;
@@ -19,7 +20,10 @@ const ARCHIVE_YEARS = Array.from({ length: 2026 - 2000 + 1 }, (_, i) => 2000 + i
 /** Complete years used for burn frequency (2000 starts in November; 2026 is partial). */
 const FULL_YEARS = ARCHIVE_YEARS.filter((y) => y >= 2001 && y <= 2025);
 const INDONESIA_BBOX = { minLat: -11.5, maxLat: 6.5, minLng: 94.5, maxLng: 141.5 };
-export const MAX_AREA_KM2 = 10_000;
+/** Large enough for a whole province (Central Kalimantan is about 154,000 km²). */
+export const MAX_AREA_KM2 = 250_000;
+/** Plots per batch upload. */
+export const MAX_BATCH_PLOTS = 500;
 
 export interface AuditPlot {
   name: string;
@@ -64,6 +68,15 @@ export interface AuditResult {
      */
     nearby: AuditDetection[] | null;
     province: { id: string; name: string } | null;
+    /** In-plot detections per year since 2021, split by position. Null without a detection archive. */
+    byYear: { year: number; inside: number; edge: number }[] | null;
+    /**
+     * Burning cells since 2021 with no point in the detection archive, when detection-level
+     * evidence was still used (the gap was under 1% of cell-days and detections were found).
+     */
+    coverageGap: { cells: number; cellDays: number } | null;
+    /** Archive cells (~5 km²) with the most in-plot detections since 2021, busiest first. */
+    topCells: { cell: string; lat: number; lng: number; count: number; lastDate: string }[] | null;
   };
   verdict: 'PASS' | 'FLAGGED';
   verdictBasis: 'detection' | 'cell';
@@ -138,23 +151,6 @@ function projector(lat0: number) {
   return ([lat, lng]: LatLng): [number, number] => [lng * kx, lat * 110.57];
 }
 
-/** Shortest distance in km from a point to the plot boundary. */
-export function distanceToBoundaryKm(ring: LatLng[], lat: number, lng: number): number {
-  const proj = projector(lat);
-  const [px, py] = proj([lat, lng]);
-  let best = Infinity;
-  for (let i = 0; i < ring.length; i++) {
-    const [ax, ay] = proj(ring[i]);
-    const [bx, by] = proj(ring[(i + 1) % ring.length]);
-    const dx = bx - ax;
-    const dy = by - ay;
-    const len = dx * dx + dy * dy;
-    const t = len ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len)) : 0;
-    best = Math.min(best, Math.hypot(px - (ax + t * dx), py - (ay + t * dy)));
-  }
-  return best;
-}
-
 const inIndonesia = ([lat, lng]: LatLng) =>
   lat >= INDONESIA_BBOX.minLat && lat <= INDONESIA_BBOX.maxLat && lng >= INDONESIA_BBOX.minLng && lng <= INDONESIA_BBOX.maxLng;
 
@@ -209,6 +205,99 @@ export function cleanRing(ring: LatLng[]): LatLng[] {
   const out = ring.filter((q, i) => i === 0 || q[0] !== ring[i - 1][0] || q[1] !== ring[i - 1][1]);
   if (out.length > 3 && out[0][0] === out[out.length - 1][0] && out[0][1] === out[out.length - 1][1]) out.pop();
   return out;
+}
+
+/**
+ * Spatial index over one plot boundary, so large plots with thousands of vertices stay fast:
+ * point-in-polygon tests only look at the edges in the point's latitude band, and the
+ * distance to the boundary only at edges in nearby grid cells.
+ */
+export class RingIndex {
+  private readonly kx: number;
+  private readonly x: Float64Array;
+  private readonly y: Float64Array;
+  private readonly n: number;
+  private readonly minX: number;
+  private readonly minY: number;
+  private readonly maxX: number;
+  private readonly maxY: number;
+  private readonly bandH: number;
+  private readonly bands: number[][];
+  private readonly cell: number;
+  private readonly grid = new Map<string, number[]>();
+
+  constructor(ring: LatLng[]) {
+    const lat0 = ring.reduce((t, q) => t + q[0], 0) / ring.length;
+    this.kx = 111.32 * Math.cos((lat0 * Math.PI) / 180);
+    this.n = ring.length;
+    this.x = Float64Array.from(ring, (q) => q[1] * this.kx);
+    this.y = Float64Array.from(ring, (q) => q[0] * 110.57);
+    this.minX = Math.min(...this.x);
+    this.maxX = Math.max(...this.x);
+    this.minY = Math.min(...this.y);
+    this.maxY = Math.max(...this.y);
+    const nBands = Math.max(1, Math.min(4096, this.n));
+    this.bandH = Math.max((this.maxY - this.minY) / nBands, 1e-9);
+    this.bands = Array.from({ length: nBands }, () => []);
+    this.cell = Math.max(2, Math.max(this.maxX - this.minX, this.maxY - this.minY) / 400);
+    for (let i = 0; i < this.n; i++) {
+      const j = (i + 1) % this.n;
+      const [y0, y1] = [Math.min(this.y[i], this.y[j]), Math.max(this.y[i], this.y[j])];
+      for (let b = this.band(y0); b <= this.band(y1); b++) this.bands[b].push(i);
+      const [x0, x1] = [Math.min(this.x[i], this.x[j]), Math.max(this.x[i], this.x[j])];
+      for (let gx = Math.floor(x0 / this.cell); gx <= Math.floor(x1 / this.cell); gx++) {
+        for (let gy = Math.floor(y0 / this.cell); gy <= Math.floor(y1 / this.cell); gy++) {
+          const key = `${gx},${gy}`;
+          const list = this.grid.get(key);
+          if (list) list.push(i);
+          else this.grid.set(key, [i]);
+        }
+      }
+    }
+  }
+
+  private band(y: number): number {
+    return Math.max(0, Math.min(this.bands.length - 1, Math.floor((y - this.minY) / this.bandH)));
+  }
+
+  contains(lat: number, lng: number): boolean {
+    const px = lng * this.kx;
+    const py = lat * 110.57;
+    if (px < this.minX || px > this.maxX || py < this.minY || py > this.maxY) return false;
+    let inside = false;
+    for (const i of this.bands[this.band(py)]) {
+      const j = (i + 1) % this.n;
+      const [xi, yi, xj, yj] = [this.x[i], this.y[i], this.x[j], this.y[j]];
+      if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  /** Distance in km to the nearest boundary edge, or Infinity when none is within `radiusKm`. */
+  distanceWithin(lat: number, lng: number, radiusKm: number): number {
+    const px = lng * this.kx;
+    const py = lat * 110.57;
+    const r = Math.ceil(radiusKm / this.cell);
+    const gx0 = Math.floor(px / this.cell);
+    const gy0 = Math.floor(py / this.cell);
+    let best = Infinity;
+    const seen = new Set<number>();
+    for (let gx = gx0 - r; gx <= gx0 + r; gx++) {
+      for (let gy = gy0 - r; gy <= gy0 + r; gy++) {
+        for (const i of this.grid.get(`${gx},${gy}`) ?? []) {
+          if (seen.has(i)) continue;
+          seen.add(i);
+          const j = (i + 1) % this.n;
+          const dx = this.x[j] - this.x[i];
+          const dy = this.y[j] - this.y[i];
+          const len = dx * dx + dy * dy;
+          const t = len ? Math.max(0, Math.min(1, ((px - this.x[i]) * dx + (py - this.y[i]) * dy) / len)) : 0;
+          best = Math.min(best, Math.hypot(px - (this.x[i] + t * dx), py - (this.y[i] + t * dy)));
+        }
+      }
+    }
+    return best <= radiusKm ? best : Infinity;
+  }
 }
 
 export interface RingFix {
@@ -269,16 +358,53 @@ export function inspectRing(raw: LatLng[]): RingCheck {
     };
   }
   if (base.areaKm2 > MAX_AREA_KM2) {
-    return { ...base, problem: `The plot is ${Math.round(base.areaKm2).toLocaleString()} km². Audit plots must be under ${MAX_AREA_KM2.toLocaleString()} km² for now; split large concessions into parts.` };
+    return { ...base, problem: `The plot is ${Math.round(base.areaKm2).toLocaleString()} km². Audit plots must be under ${MAX_AREA_KM2.toLocaleString()} km², about the size of a large province; split it into parts.` };
   }
   if (raw.length !== ring.length) base.notes.push(`${raw.length - ring.length} repeated vertices were removed.`);
   if (base.areaKm2 < 0.01) base.notes.push('The plot is under 1 ha, smaller than one 375 m satellite pixel. Detections can only be placed to within a pixel.');
+  if (base.areaKm2 > 10_000) base.notes.push('Large plot: the first audit reads the whole 26-year archive and can take a minute.');
   return { ...base, problem: null };
 }
 
 /** Problems that stop an audit from running, or null. */
 export function validatePlot(ring: LatLng[]): string | null {
   return inspectRing(ring).problem;
+}
+
+// ─── Archive access ────────────────────────────────────────────────────────────
+
+let tileIndex: Promise<HexTileIndex | null> | null = null;
+const tileCache = new Map<string, Promise<HexYear | null>>();
+
+/**
+ * The tiled hex layout (AGENTS.md section 5) once area 1 publishes it. The dev server answers
+ * a missing file with index.html, so anything that is not JSON counts as "no tiles yet".
+ */
+function fetchTileIndex(): Promise<HexTileIndex | null> {
+  tileIndex ??= fetch('/data/hex/index.json')
+    .then(async (r) => (r.ok && (r.headers.get('content-type') ?? '').includes('json') ? ((await r.json()) as HexTileIndex) : null))
+    .catch(() => null);
+  return tileIndex;
+}
+
+function fetchTile(year: number, tile: string): Promise<HexYear | null> {
+  const key = `${year}/${tile}`;
+  let p = tileCache.get(key);
+  if (!p) {
+    p = fetch(`/data/${hexTilePath(year, tile)}`).then((r) => (r.ok ? (r.json() as Promise<HexYear>) : null)).catch(() => null);
+    tileCache.set(key, p);
+  }
+  return p;
+}
+
+/** One year of hex records for the given cells: only the tiles they touch, else the whole year. */
+async function hexRecordsFor(year: number, cells: string[]): Promise<HexYear[]> {
+  const index = await fetchTileIndex();
+  if (!index) return [await fetchHexYear(year)];
+  const available = new Set(index.tiles[String(year)] ?? []);
+  const wanted = [...new Set(cells.map((c) => cellToParent(c, index.tileResolution)))].filter((t) => available.has(t));
+  const tiles = await Promise.all(wanted.map((t) => fetchTile(year, t)));
+  return tiles.filter((t): t is HexYear => t !== null);
 }
 
 export async function runAudit(plot: AuditPlot, onProgress?: (done: number, total: number) => void): Promise<AuditResult> {
@@ -295,16 +421,17 @@ export async function runAudit(plot: AuditPlot, onProgress?: (done: number, tota
 
   await Promise.all(
     ARCHIVE_YEARS.map(async (year) => {
-      const hex = await fetchHexYear(year);
-      const idx = new Set<number>();
-      hex.cells.forEach((c, i) => cellSet.has(c) && idx.add(i));
-      for (let i = 0; i < hex.value.length; i++) {
-        if (idx.has(hex.cell[i])) {
-          const key = `${year}-${hex.month[i]}`;
-          sums.set(key, (sums.get(key) ?? 0) + hex.value[i]);
-          if (year >= FIRST_POST_YEAR) {
-            const cell = hex.cells[hex.cell[i]];
-            postByCell.set(cell, (postByCell.get(cell) ?? 0) + hex.value[i]);
+      for (const hex of await hexRecordsFor(year, cells)) {
+        const idx = new Set<number>();
+        hex.cells.forEach((c, i) => cellSet.has(c) && idx.add(i));
+        for (let i = 0; i < hex.value.length; i++) {
+          if (idx.has(hex.cell[i])) {
+            const key = `${year}-${hex.month[i]}`;
+            sums.set(key, (sums.get(key) ?? 0) + hex.value[i]);
+            if (year >= FIRST_POST_YEAR) {
+              const cell = hex.cells[hex.cell[i]];
+              postByCell.set(cell, (postByCell.get(cell) ?? 0) + hex.value[i]);
+            }
           }
         }
       }
@@ -315,15 +442,18 @@ export async function runAudit(plot: AuditPlot, onProgress?: (done: number, tota
   let detections: AuditDetection[] | null = null;
   let nearby: AuditDetection[] | null = null;
   let province: { id: string; name: string } | null = null;
+  let byYear: AuditResult['post']['byYear'] = null;
+  let coverageGap: AuditResult['post']['coverageGap'] = null;
+  let topCells: AuditResult['post']['topCells'] = null;
   if (provinces.length) {
-    const aoi = { kind: 'polygon' as const, points: ring };
+    const index = new RingIndex(ring);
     const coveredCells = new Set<string>();
     const found: AuditDetection[] = [];
     const near: AuditDetection[] = [];
     const lats = ring.map((q) => q[0]);
     const lngs = ring.map((q) => q[1]);
-    // Pixels reach at most ~1 km from their centre at swath edges: a cheap box test first.
-    const pad = 0.02;
+    // MODIS pixels reach up to ~2.4 km from their centre at swath edges: a cheap box test first.
+    const pad = 0.03;
     const box = { minLat: Math.min(...lats) - pad, maxLat: Math.max(...lats) + pad, minLng: Math.min(...lngs) - pad, maxLng: Math.max(...lngs) + pad };
     await Promise.all(
       provinces.flatMap((prov) =>
@@ -337,9 +467,10 @@ export async function runAudit(plot: AuditPlot, onProgress?: (done: number, tota
             if (p.lat < box.minLat || p.lat > box.maxLat || p.lon < box.minLng || p.lon > box.maxLng) continue;
             const modis = p.sensor === 'MODIS';
             const halfPixelKm = (Math.max(p.scan, p.track) || (modis ? 1 : 0.375)) / 2;
-            const edgeKm = distanceToBoundaryKm(ring, p.lat, p.lon);
-            const inside = aoiContains(aoi, p.lat, p.lon);
-            if (!inside && edgeKm > halfPixelKm) continue;
+            const inside = index.contains(p.lat, p.lon);
+            // Exact distance only matters near the boundary: Infinity means "farther than half a pixel".
+            const edgeKm = index.distanceWithin(p.lat, p.lon, halfPixelKm);
+            if (!inside && edgeKm === Infinity) continue;
             (inside ? found : near).push({
               date: p.date, time: p.time, lat: p.lat, lng: p.lon, sensor: modis ? 'MODIS' : 'VIIRS',
               satellite: platformName(p.satellite), confidence: p.conf, frp: p.frp, edgeKm, halfPixelKm,
@@ -348,14 +479,41 @@ export async function runAudit(plot: AuditPlot, onProgress?: (done: number, tota
         }),
       ),
     );
-    // Detection level is valid only if every overlapping cell that burned after the
-    // cutoff has points in the loaded archives. Otherwise part of the plot lies in a
-    // province without a detection archive, and the cell-level screen is used instead.
-    const uncovered = [...postByCell].some(([cell, v]) => v > 0 && !coveredCells.has(cell));
-    if (!uncovered) {
+    // Detection level needs the detection archive to cover the cells that burned after the
+    // cutoff. A large plot can have a stray cell with a fraction of a cell-day and no matching
+    // point, so a gap under 1% of the cell-days is tolerated, but only when detections were
+    // found: a gap can never turn into "no burning detected". Otherwise part of the plot lies
+    // outside the detection archive and the conservative cell-level screen is used instead.
+    const gap = [...postByCell].filter(([cell, v]) => v > 0 && !coveredCells.has(cell));
+    const gapDays = gap.reduce((t, [, v]) => t + v, 0);
+    const totalDays = [...postByCell.values()].reduce((t, v) => t + v, 0);
+    const usable = gap.length === 0 || (found.length > 0 && gapDays <= 0.01 * totalDays);
+    if (usable) {
+      coverageGap = gap.length ? { cells: gap.length, cellDays: Math.round(gapDays * 100) / 100 } : null;
       const newestFirst = (a: AuditDetection, b: AuditDetection) => (a.date + a.time < b.date + b.time ? 1 : -1);
       detections = found.sort(newestFirst);
       nearby = near.sort(newestFirst);
+      byYear = postYears.map((year) => {
+        const ofYear = found.filter((d) => d.date.startsWith(String(year)));
+        const inside = ofYear.filter(isCore).length;
+        return { year, inside, edge: ofYear.length - inside };
+      });
+      const perCell = new Map<string, { count: number; lastDate: string }>();
+      for (const d of found) {
+        const c = archiveCell(d.lat, d.lng);
+        const e = perCell.get(c);
+        if (e) {
+          e.count++;
+          if (d.date > e.lastDate) e.lastDate = d.date;
+        } else perCell.set(c, { count: 1, lastDate: d.date });
+      }
+      topCells = [...perCell]
+        .sort((a, b) => b[1].count - a[1].count)
+        .slice(0, 8)
+        .map(([cell, e]) => {
+          const [lat, lng] = cellToLatLng(cell);
+          return { cell, lat, lng, ...e };
+        });
       province = provinces.length === 1 ? provinces[0] : { id: provinces.map((p) => p.id).join('+'), name: provinces.map((p) => p.name).join(' / ') };
     }
   }
@@ -388,7 +546,7 @@ export async function runAudit(plot: AuditPlot, onProgress?: (done: number, tota
     cells,
     monthly,
     yearly,
-    post: { cellDays: postCellDays, detections, nearby, province },
+    post: { cellDays: postCellDays, detections, nearby, province, byYear, topCells, coverageGap },
     verdict: flagged ? 'FLAGGED' : 'PASS',
     verdictBasis,
     insurance: {
@@ -461,6 +619,78 @@ export function parseCsvRing(text: string): LatLng[] {
   const ring = rows.slice(1).filter((r) => r.length > Math.max(latIdx, lngIdx) && r[latIdx] !== '').map((r) => [num(r[latIdx]), num(r[lngIdx])] as LatLng);
   if (ring.length > 3 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]) ring.pop();
   return ring;
+}
+
+// ─── Batch input ───────────────────────────────────────────────────────────────
+
+export interface ParsedPlot {
+  name: string;
+  ring: LatLng[];
+  note?: string;
+}
+
+const outerRingOf = (g: Record<string, unknown>): { ring: Position[] | null; parts: number } => {
+  if (g.type === 'Polygon') return { ring: (g.coordinates as Position[][])[0] ?? null, parts: 1 };
+  if (g.type === 'MultiPolygon') {
+    const outers = (g.coordinates as Position[][][]).map((q) => q[0]);
+    return { ring: largestRing(outers), parts: outers.length };
+  }
+  return { ring: null, parts: 0 };
+};
+
+const featureName = (props: Record<string, unknown> | undefined, fallback: string): string => {
+  const keys = ['plot_id', 'plot', 'name', 'Name', 'NAME', 'nama', 'id', 'ID', 'kode'];
+  for (const k of keys) {
+    const v = props?.[k];
+    if (typeof v === 'string' || typeof v === 'number') return String(v);
+  }
+  return fallback;
+};
+
+/**
+ * Every plot in a file. A GeoJSON FeatureCollection gives one plot per polygon feature; a CSV
+ * with a plot column (plot_id, plot, id, name, nama, kode) gives one plot per value, in file
+ * order. Anything else is a single plot.
+ */
+export function parsePlots(text: string, fileName: string): ParsedPlot[] {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.csv') || lower.endsWith('.txt')) return parseCsvPlots(text, fileName);
+  const doc = JSON.parse(text) as Record<string, unknown>;
+  const features = doc.type === 'FeatureCollection' ? (doc.features as Record<string, unknown>[]) : [];
+  const polygons = features.filter((f) => {
+    const g = f.geometry as Record<string, unknown> | null;
+    return g && (g.type === 'Polygon' || g.type === 'MultiPolygon');
+  });
+  if (polygons.length <= 1) {
+    const g = parseGeoJson(text);
+    return [{ name: g.name ? `${g.name} (${fileName})` : fileName, ring: g.ring, note: g.parts > 1 ? `The file has ${g.parts} polygons; the largest was audited.` : undefined }];
+  }
+  return polygons.map((f, i) => {
+    const { ring, parts } = outerRingOf(f.geometry as Record<string, unknown>);
+    const latLng = cleanRing((ring ?? []).map(([lng, lat]) => [lat, lng] as LatLng));
+    return {
+      name: featureName(f.properties as Record<string, unknown> | undefined, `Plot ${i + 1}`),
+      ring: latLng,
+      note: parts > 1 ? `${parts} polygons; the largest was audited.` : undefined,
+    };
+  });
+}
+
+function parseCsvPlots(text: string, fileName: string): ParsedPlot[] {
+  const lines = text.trim().split(/\r*\n/);
+  const sep = lines[0].includes('\t') ? '\t' : lines[0].includes(';') ? ';' : ',';
+  const header = lines[0].split(sep).map((h) => h.trim().replace(/^"|"$/g, '').toLowerCase());
+  const plotIdx = header.findIndex((h) => ['plot_id', 'plot', 'id', 'name', 'nama', 'kode', 'plot_name'].includes(h));
+  if (plotIdx < 0) return [{ name: fileName, ring: parseCsvRing(text) }];
+  const groups = new Map<string, string[]>();
+  for (const line of lines.slice(1)) {
+    const id = line.split(sep)[plotIdx]?.trim().replace(/^"|"$/g, '');
+    if (!id) continue;
+    const rows = groups.get(id);
+    if (rows) rows.push(line);
+    else groups.set(id, [line]);
+  }
+  return [...groups].map(([id, rows]) => ({ name: id, ring: parseCsvRing([lines[0], ...rows].join('\n')) }));
 }
 
 // ─── Demo plots (real coordinates chosen from the processed archive) ───────────
